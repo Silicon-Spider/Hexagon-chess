@@ -60,7 +60,7 @@
   <main class="layout">
     <section class="stage" aria-label="Board">
       <div class="board-holder">
-        <svg id="board" class="board" role="application" aria-label="Hexagonal chess board" aria-describedby="status-main"></svg>
+        <svg id="board" class="board" role="img" aria-label="Hexagonal chess board. To play from the keyboard, type moves in the field under the move list." aria-describedby="status-main"></svg>
         <div class="board-loading" aria-hidden="true"><span class="spinner"></span><span>Loading engine…</span></div>
       </div>
     </section>
@@ -118,6 +118,12 @@
           <span class="nav-sep" aria-hidden="true"></span>
           <button type="button" class="btn btn-icon" id="btn-flip" title="Flip the board (F)" aria-label="Flip the board"><svg class="icon" aria-hidden="true"><use href="#i-flip"/></svg></button>
         </div>
+        <form class="move-entry" id="move-form" autocomplete="off">
+          <label class="sr-only" for="move-input">Type a move</label>
+          <input type="text" class="mono" id="move-input" spellcheck="false" autocapitalize="off" autocorrect="off" enterkeyhint="go" placeholder="Type a move (Nf3, e4e5)">
+          <button type="submit" class="btn" id="move-play">Play</button>
+          <p class="field-msg" id="move-msg" role="alert"></p>
+        </form>
       </section>
 
       <section class="actions" aria-label="Actions">
@@ -182,7 +188,7 @@
         </div>
       </div>
       <label class="switch" data-when="hvh"><input type="checkbox" name="autoflip"><span class="switch-ui" aria-hidden="true"></span><span>Turn the board after every move</span></label>
-      <p class="field-note" data-when="cvc">The computer plays both sides. Pause, step back or take over at any time.</p>
+      <p class="field-note" data-when="cvc">The computer plays both sides. Pause or step back through the moves at any time.</p>
     </div>
     <footer class="dialog-foot">
       <button type="button" class="btn" data-close>Cancel</button>
@@ -283,6 +289,7 @@
 </dialog>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<p class="sr-only" id="move-announce" aria-live="polite"></p>
 <noscript><p class="noscript">Hexchess needs JavaScript (and WebAssembly) to run.</p></noscript>
 <script>
 /* Start-up guard. A classic script, so it also runs where the module app cannot: browsers

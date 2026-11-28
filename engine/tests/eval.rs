@@ -2,7 +2,7 @@
 mod common;
 
 use common::*;
-use hexchess_engine::eval::{self, evaluate, evaluate_stm, passed_pawns, PIECE_VALUE, TEMPO};
+use hexchess_engine::eval::{self, evaluate, evaluate_stm, passed_pawns, EVAL_LIMIT, PIECE_VALUE, TEMPO};
 use hexchess_engine::geometry::*;
 use hexchess_engine::variant::{PAWN_ATTACKS, PAWN_PUSH};
 use hexchess_engine::*;
@@ -272,4 +272,24 @@ fn centralisation_and_king_safety_have_the_right_sign() {
     let central = evaluate(&pos("Kf6 Pb2 kf11 pk7", "w - 0 1", g));
     let corner = evaluate(&pos("Ka1 Pb2 kf11 pk7", "w - 0 1", g));
     assert!(central > corner + 30, "{central} vs {corner}");
+}
+
+#[test]
+fn huge_material_is_clamped_below_the_mate_range() {
+    // 40 white queens (a loadable FEN, impossible in a game): the evaluation would exceed the
+    // mate scores (29872+), so the search took the first move it tried for a mate and stopped.
+    // Clamped, the search finds a real mate in one.
+    let f = "1/Q1Q/Q3Q/Q2Q2Q/QQ5rr/QQQ2Q2Qrk/QQQ6rr/QQQ7Q/QQQ7Q/QQQQ6Q/KQQQQQQQQQQ w - 0 1";
+    for v in Variant::ALL {
+        assert_eq!(hc_eval_of(f, v), EVAL_LIMIT, "{v:?}");
+        let g = Game::from_fen(f, v).unwrap();
+        assert_eq!(evaluate_stm(g.position()), EVAL_LIMIT + TEMPO);
+        let r = search::search(&g, &search::SearchLimits { max_depth: 4, time_ms: 0, noise_cp: 0, seed: 0 });
+        assert_eq!(r.info.score, search::MATE_SCORE - 1, "{v:?}");
+        let mut after = g.clone();
+        assert!(after.make_move(r.best));
+        assert_eq!(after.status(), Status::Checkmate, "{v:?}: {}", g.san(r.best).unwrap());
+    }
+    let mirrored = mirror(&Position::from_fen(f, Variant::Glinski).unwrap());
+    assert_eq!(evaluate(&mirrored), -EVAL_LIMIT);
 }

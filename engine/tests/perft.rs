@@ -30,6 +30,40 @@ fn mccooey_perft_matches_published_numbers() {
 }
 
 #[test]
+fn positions_with_hundreds_of_moves_list_them_all() {
+    // Strict-valid FENs (impossible material: 28-31 queens) with more than 512 legal moves,
+    // counted by tools/reference/hexref.mjs. A fixed-size move list once dropped the moves
+    // past 512, so the last queens' moves were missing and SAN disambiguation went wrong.
+    let cases = [
+        ("Q/Q1Q/Q3Q/Q2Q2Q/Q7Q/Q2Q1Q1Q2K/Q9Q/Q2Q6Q/QR8Q/BpR7Q/kBQQQQQQQQQ w - 0 1", 565),
+        ("1/Q1Q/Q3Q/Q2Q2Q/Q6rr/Q4Q2Qrk/Q8rr/Q9Q/1Q8Q/1Q8Q/KQQQQQQQQQQ w - 0 1", 526),
+        ("Q/Q1Q/Q3Q/3Q2Q/BNR5Q/Nk1N1Q1Q2Q/BNR7Q/3Q1Q4Q/Q9Q/Q9Q/QQKQQQQQQQQ w - 0 1", 528),
+    ];
+    for (fen, n) in cases {
+        let mut g = Game::from_fen(fen, Variant::Glinski).unwrap();
+        assert_eq!(g.legal_moves().len(), n, "{fen}");
+        assert_eq!(g.position().clone().perft(1), n as u64);
+        assert_eq!(g.gen_moves_into_buffer(), n);
+        let mut keys: Vec<u32> = g.legal_moves().iter().map(|m| m.key()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "distinct moves");
+    }
+    let g = Game::from_fen(cases[0].0, Variant::Glinski).unwrap();
+    // l3, l4 and l5 hold the queens generated last.
+    for (from, count) in [("l3", 15), ("l4", 20), ("l5", 19)] {
+        assert_eq!(moves_from(g.position(), from).len(), count, "{from}");
+    }
+    let mv = g.parse_move("l3k4").expect("l3k4 is legal");
+    assert!(g.clone().make_move(mv));
+    // a3e5 and l3e5 both reach e5 (and other queens share the a-file and rank 3).
+    assert_eq!(g.san(g.parse_move("a3e5").unwrap()).as_deref(), Some("Qa3e5"));
+    assert_eq!(g.san(g.parse_move("l3e5").unwrap()).as_deref(), Some("Qle5"));
+    let g = Game::from_fen(cases[1].0, Variant::Glinski).unwrap();
+    assert!(g.clone().play("l4l5").is_some(), "the last queen's moves are playable");
+}
+
+#[test]
 fn depth_one_breakdowns() {
     let count = |v: Variant| {
         let p = Position::start(v);
@@ -68,9 +102,11 @@ fn divide_sums_to_perft() {
 }
 
 #[test]
-fn print_deeper_perft_for_the_record() {
-    for (v, depths) in [(Variant::Glinski, 4..=5), (Variant::McCooey, 4..=5)] {
-        for depth in depths {
+fn deeper_perft_matches_spec() {
+    // SPEC §2.4 validation data (McCooey d4 per the §2.4 erratum; cross-checked with the
+    // independent reference).
+    for (v, expected) in [(Variant::Glinski, [7_282_418u64, 401_622_759]), (Variant::McCooey, [1_157_852, 45_293_892])] {
+        for depth in 4..=5 {
             let t0 = clock_ms();
             let n = perft(v, depth);
             let ms = clock_ms() - t0;
@@ -79,9 +115,7 @@ fn print_deeper_perft_for_the_record() {
                 v.name(),
                 n as f64 / (ms.max(0.001) * 1000.0)
             );
-            if depth == 4 && v == Variant::Glinski {
-                assert_eq!(n, 7_282_418, "Gliński perft(4) (cross-checked with the independent reference)");
-            }
+            assert_eq!(n, expected[depth as usize - 4], "{} perft({depth}) (SPEC §2.4)", v.name());
         }
     }
     let t0 = clock_ms();

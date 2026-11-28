@@ -29,8 +29,9 @@ export function shadeClusterSvg(variant, cls = 'shade-cluster') {
   return s + '</svg>';
 }
 
+/** Check the radio of a group whose value is `value` (compared as text, never put in a selector). */
 function setRadio(form, name, value) {
-  const input = form.querySelector(`input[name="${name}"][value="${value}"]`);
+  const input = $$(`input[name="${name}"]`, form).find((i) => i.value === String(value));
   if (input) input.checked = true;
 }
 
@@ -262,6 +263,14 @@ export function setupPositionDialog({ onLoad }) {
       select.value = String(variant);
       say('');
       openDialog(dlg);
+    },
+    /** Keep the read-only fields in step with the game (the computer may move meanwhile). */
+    refresh({ fen, exportText: text }) {
+      if (current.value !== fen) current.value = fen;
+      if (exportText.value !== text) exportText.value = text;
+    },
+    get isOpen() {
+      return dlg.open;
     },
   };
 }

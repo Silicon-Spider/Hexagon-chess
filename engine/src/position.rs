@@ -776,7 +776,9 @@ impl Position {
     }
 
     /// Serialises the position as FEN (SPEC §5.1). The ep field is written whenever the
-    /// previous move was a double step.
+    /// previous move was a double step. The move counters are written capped at
+    /// [`MAX_FEN_COUNTER`], the largest value the parser accepts, so the output always loads
+    /// back (play can carry the fullmove number past a loaded 999999999).
     pub fn to_fen(&self) -> String {
         let mut s = String::with_capacity(96);
         for rank in (1..=11usize).rev() {
@@ -811,18 +813,21 @@ impl Position {
             None => s.push('-'),
         }
         s.push(' ');
-        s.push_str(&self.halfmove.to_string());
+        s.push_str(&self.halfmove.min(MAX_FEN_COUNTER).to_string());
         s.push(' ');
-        s.push_str(&self.fullmove.to_string());
+        s.push_str(&self.fullmove.min(MAX_FEN_COUNTER).to_string());
         s
     }
 }
+
+/// Largest halfmove clock / fullmove number a FEN may contain (at most 9 digits).
+pub const MAX_FEN_COUNTER: u32 = 999_999_999;
 
 fn parse_counter(s: &str) -> Option<u32> {
     if s.is_empty() || s.len() > 9 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    s.parse().ok()
+    s.parse().ok().filter(|&n| n <= MAX_FEN_COUNTER)
 }
 
 #[cfg(test)]

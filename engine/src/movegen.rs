@@ -14,11 +14,17 @@ use crate::geometry::*;
 use crate::position::*;
 use crate::variant::*;
 
-/// Capacity of a [`MoveList`]. Far above any reachable position's move count
-/// (a lone queen has at most 42 moves; the start positions have 51 / 31).
-pub const MAX_MOVES: usize = 512;
+/// Capacity of a [`MoveList`]: enough for EVERY position, whatever its material (FEN loading
+/// accepts any number of queens). Summing, over the 91 cells, the most moves that can end on
+/// a cell (one slider move per non-empty ray, one per knight origin, one king move and the
+/// pawn moves, times 4 on promotion cells) bounds the move count by 2053 (Gliński) / 2030
+/// (McCooey); the unit test `move_list_capacity_covers_every_position` recomputes this.
+/// Real games stay far lower (start positions 51 / 31; the most found by search ≈ 565, with
+/// 30 queens). Lists of this size are never kept on the stack of a recursive search path.
+pub const MAX_MOVES: usize = 2112;
 
-/// Fixed-capacity, allocation-free move list (lives on the stack). Derefs to `[Move]`.
+/// Fixed-capacity, allocation-free move list (about 8 KiB; fine on the stack, but not once per
+/// level of a deep recursion). Derefs to `[Move]`.
 pub struct MoveList {
     len: usize,
     buf: [MaybeUninit<Move>; MAX_MOVES],
@@ -29,14 +35,15 @@ impl MoveList {
     pub fn new() -> MoveList {
         MoveList { len: 0, buf: [const { MaybeUninit::uninit() }; MAX_MOVES] }
     }
-    /// Appends a move (silently ignored if the list is full — cannot happen in practice).
+    /// Appends a move. The list cannot overflow ([`MAX_MOVES`] bounds every position); if it
+    /// ever did, this panics (a trap in wasm) rather than silently dropping legal moves.
     #[inline(always)]
     pub fn push(&mut self, mv: Move) {
         if self.len < MAX_MOVES {
             self.buf[self.len] = MaybeUninit::new(mv);
             self.len += 1;
         } else {
-            debug_assert!(false, "MoveList overflow");
+            overflow();
         }
     }
     #[inline(always)]
@@ -70,6 +77,12 @@ impl MoveList {
         let key = key & Move::KEY_MASK;
         self.iter().copied().find(|m| m.key() == key)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn overflow() -> ! {
+    panic!("MoveList overflow")
 }
 
 impl Default for MoveList {
@@ -552,5 +565,56 @@ impl Position {
             out.push((mv, n));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Upper bound on the number of (pseudo-)legal moves of any position of `variant` (any
+    /// material, any placement), computed from the move tables by summing, over every target
+    /// cell, the most moves that can end there: one slider move per non-empty ray (only the
+    /// nearest piece on a ray can slide to the cell), one per knight origin, one king move, and
+    /// the pawn moves (push, double step, captures or en passant), times 4 on promotion cells.
+    fn move_count_bound(variant: Variant) -> usize {
+        let v = variant as usize;
+        let mut best = 0;
+        for us in [WHITE, BLACK] {
+            let mut total = 0;
+            for x in 0..NUM_CELLS {
+                let sliders = (0..NUM_DIRS).filter(|&d| RAYS[d][x] != 0).count();
+                let knights = KNIGHT_ATTACKS[x].count_ones() as usize;
+                let king = (KING_ATTACKS[x] != 0) as usize;
+                let mut pawn = 0;
+                for o in 0..NUM_CELLS {
+                    let f = PAWN_PUSH[us][o];
+                    if f as usize == x {
+                        pawn += 1;
+                    }
+                    if f != NO_CELL && VARIANTS[v].double_step[us] & bit(o) != 0 && PAWN_PUSH[us][f as usize] as usize == x {
+                        pawn += 1;
+                    }
+                    if PAWN_ATTACKS[v][us][o] & bit(x) != 0 {
+                        pawn += 1;
+                    }
+                }
+                if PROMOTION_CELLS[us] & bit(x) != 0 {
+                    pawn *= 4;
+                }
+                total += sliders + knights + king + pawn;
+            }
+            best = best.max(total);
+        }
+        best
+    }
+
+    #[test]
+    fn move_list_capacity_covers_every_position() {
+        for v in [Variant::Glinski, Variant::McCooey] {
+            let bound = move_count_bound(v);
+            println!("{v:?}: at most {bound} moves");
+            assert!(bound <= MAX_MOVES, "{v:?}: bound {bound} > MAX_MOVES {MAX_MOVES}");
+        }
     }
 }

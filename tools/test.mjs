@@ -4,6 +4,7 @@
 //   3. Node tests driving the real .wasm through web/js/engine.js   tools/wasm-tests.mjs
 //   4. self-tests of the independent reference implementation      tools/reference/hexref.test.mjs
 //   5. differential test, engine vs reference (quick subset)        tools/difftest.mjs --quick
+//   6. dev server, single-file bundler and cargo artifact lookup     tools/tooling-tests.mjs
 // Steps 3 and 5 need step 2 (they would otherwise test a stale .wasm) and are skipped if it
 // fails. The thorough differential run is `node tools/difftest.mjs --full`.
 import { spawnSync } from 'node:child_process';
@@ -32,6 +33,7 @@ const steps = [
   ['wasm tests (node)', () => run('wasm tests (node)', node, [tool('wasm-tests.mjs')], ROOT), 'wasm build'],
   ['reference self-tests', () => run('reference self-tests', node, [tool('reference', 'hexref.test.mjs')], ROOT)],
   ['difftest --quick (engine vs reference)', () => run('difftest --quick (engine vs reference)', node, [tool('difftest.mjs'), '--quick'], ROOT), 'wasm build'],
+  ['tooling tests (serve, bundler, build)', () => run('tooling tests (serve, bundler, build)', node, [tool('tooling-tests.mjs')], ROOT)],
 ];
 
 const results = new Map();

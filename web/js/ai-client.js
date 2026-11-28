@@ -8,8 +8,8 @@
 /** Strength table of §9.3 (index = level). */
 export const LEVELS = [
   null,
-  { maxDepth: 1, timeMs: 0, noise: 250 },
-  { maxDepth: 2, timeMs: 0, noise: 120 },
+  { maxDepth: 1, timeMs: 1000, noise: 250 },
+  { maxDepth: 2, timeMs: 1000, noise: 120 },
   { maxDepth: 3, timeMs: 400, noise: 40 },
   { maxDepth: 4, timeMs: 700, noise: 0 },
   { maxDepth: 6, timeMs: 1200, noise: 0 },
@@ -29,12 +29,13 @@ export function levelParams(level) {
   return LEVELS[clampLevel(level)];
 }
 
-/** Short human description of a level's search budget. */
+/** Short human description of a level's search budget. A depth-capped level's time limit is
+ *  only a safety cap, so it is not shown. */
 export function levelDescription(level) {
   const p = levelParams(level);
   const parts = [];
   if (p.maxDepth) parts.push(`depth ${p.maxDepth}`);
-  if (p.timeMs) parts.push(p.timeMs >= 1000 ? `${(p.timeMs / 1000).toFixed(p.timeMs % 1000 ? 1 : 0)} s` : `${p.timeMs} ms`);
+  else if (p.timeMs) parts.push(p.timeMs >= 1000 ? `${(p.timeMs / 1000).toFixed(p.timeMs % 1000 ? 1 : 0)} s` : `${p.timeMs} ms`);
   if (p.noise) parts.push('relaxed');
   return parts.join(' · ');
 }
@@ -183,11 +184,16 @@ export class AiClient {
    */
   search(req) {
     this.cancel();
+    const v = req.variant;
+    if (!Number.isInteger(v) || v < 0 || v >= this.engine.variantCount()) {
+      // Never coerce: a bad variant must not silently become variant 0 (SPEC §7/§8.2).
+      return Promise.resolve({ id: ++this.seq, move: 0, info: null, via: 'none', error: `invalid variant ${String(v)}` });
+    }
     const params = req.level !== undefined ? levelParams(req.level) : {};
     const p = {
       id: ++this.seq,
       req: {
-        variant: req.variant >>> 0,
+        variant: v,
         startFen: req.startFen || '',
         moves: (req.moves || []).map((m) => m >>> 0),
         maxDepth: (req.maxDepth !== undefined ? req.maxDepth : params.maxDepth) >>> 0,

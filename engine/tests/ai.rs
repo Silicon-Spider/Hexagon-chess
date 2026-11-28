@@ -9,7 +9,7 @@ mod common;
 use common::*;
 use hexchess_engine::eval::PIECE_VALUE;
 use hexchess_engine::geometry::*;
-use hexchess_engine::search::{search, SearchLimits, SearchResult, MATE_SCORE, STALEMATE_VALUE};
+use hexchess_engine::search::{noise_offset, search, SearchLimits, SearchResult, MATE_SCORE, STALEMATE_VALUE};
 use hexchess_engine::*;
 
 const G: Variant = Variant::Glinski;
@@ -199,6 +199,29 @@ fn mccooey_does_not_stalemate_when_it_can_win() {
 }
 
 #[test]
+fn shallow_searches_do_not_stalemate_when_they_can_win() {
+    // At depth 1 (level 1) every reply is a quiescence node, which used to stand pat on the
+    // material instead of noticing the stalemate. Stalemating is never best here: a draw in
+    // McCooey, worth only STALEMATE_VALUE under Gliński's rule, while White wins outright.
+    for fen in [
+        "1/3/5/7/9/11/3K7/1Q9/10P/4R2p3/10k w - 0 1", // Qxh2 stalemates
+        "1/3/5/4P2/9/5p5/k10/5K5/1Q9/11/10R w - 0 1", // Rxf6 stalemates
+        "1/3/4k/7/9/9R1/7K3/6Q4/11/11/11 w - 0 1",    // Qe7 / Qg6 stalemate, Qg9# mates
+    ] {
+        for v in Variant::ALL {
+            let g = game(fen, v);
+            for (d, noise) in [(1, 250), (2, 120)] {
+                for seed in 0..40 {
+                    let lim = SearchLimits { max_depth: d, time_ms: 0, noise_cp: if seed == 0 { 0 } else { noise }, seed };
+                    let r = search(&g, &lim);
+                    assert!(!is_stalemate(&after(g.position(), r.best)), "{v:?} {fen} {lim:?}: {} stalemates", san(&g, r.best));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn stalemate_is_scored_per_variant() {
     // White's king takes the rook on f3; Black (king f1, pawn f4 blocked) is then stalemated.
     // Any other move leaves White a rook down, so stalemating is best in both variants:
@@ -217,6 +240,62 @@ fn stalemate_is_scored_per_variant() {
     assert!(g.play("Kxf3").is_some());
     assert_eq!(g.status(), Status::Stalemate);
     assert!(search(&g, &depth(3)).best.is_none());
+}
+
+#[test]
+fn noisy_levels_play_the_fastest_mate() {
+    // Mate scores are only 2 cp apart per ply, so adding the level noise to them made levels
+    // 1-3 pick a slower mate (or, when lost, a quicker one) instead of the mate in one.
+    let cases = [
+        (M, "1/3/3R1/5Q1/4p4/3p1P3pk/4p6/4P6/3P2P1P2/7P3/2P4K3 w - 1 39", 3, 40, &["Qxk6#"][..]),
+        (G, "1/3/5/6Q/4Q4/5N2pp1/6p3k/2P5PP1/8P2/9K1/11 w - 5 64", 3, 40, &["Nh7#", "Qik7#"][..]),
+        (G, "1/3/5/5Qb/2BB2pp1/6N2pk/1p4P1r2/3PP1P1N2/1P2R4P1/2P1B3P2/6K1R2 w - 7 28", 1, 250, &["Qxi8#"][..]),
+    ];
+    for (v, fen, d, noise, mates) in cases {
+        let g = game(fen, v);
+        let mut seen = Vec::new();
+        for seed in 0..64 {
+            let r = search(&g, &SearchLimits { max_depth: d, time_ms: 0, noise_cp: noise, seed });
+            let s = san(&g, r.best);
+            assert!(mates.contains(&s.as_str()), "{fen} depth {d} noise {noise} seed {seed}: {s} ({})", r.info.score);
+            assert_eq!(r.info.score, MATE_SCORE - 1, "reported score is the un-noised one");
+            if !seen.contains(&s) {
+                seen.push(s);
+            }
+        }
+        // Equally fast mates are still varied by the seed.
+        assert_eq!(seen.len(), mates.len(), "{fen}: {seen:?}");
+    }
+    // After 39.c3 Black is mated by force; Kk5 is the only move that does not allow mate in 1.
+    let mut g = game(cases[0].1, M);
+    assert!(g.play("c3").is_some());
+    for (d, noise) in [(2, 120), (3, 40)] {
+        for seed in 0..64 {
+            let r = search(&g, &SearchLimits { max_depth: d, time_ms: 0, noise_cp: noise, seed });
+            assert_eq!(san(&g, r.best), "Kk5", "depth {d} noise {noise} seed {seed}");
+        }
+    }
+}
+
+#[test]
+fn quiescence_stays_bounded_in_wild_positions() {
+    // Loaded positions with many passed pawns: quiet queen promotions searched at every
+    // quiescence node, chains of all evasions and checking captures, and full-window root
+    // searches in noise mode made a depth-1 search take 19-69 million nodes (seconds to
+    // minutes in wasm, with no time check during depth 1).
+    let cases = [
+        (G, "1/3/5/3k2p/7B1/1r3p5/P7Bp1/1b1p3R2r/6p1K2/1bQprp2p2/NP8B b - 0 1"),
+        (M, "K/3/5/2r4/1P3N3/1N9/2rBN2p3/3B1p1b2P/3N7/1p2Bb1r1k1/b10 b - 0 1"),
+        (G, "1/1P1/3P1/1P3P1/1P4K2/k5N2P1/10P/11/p7p1n/2pp1p2pp1/11 b - 0 60"),
+    ];
+    for (v, fen) in cases {
+        let g = game(fen, v);
+        for (d, noise) in [(1, 250), (2, 120), (1, 0), (4, 0)] {
+            let r = search(&g, &SearchLimits { max_depth: d, time_ms: 0, noise_cp: noise, seed: 12345 });
+            assert!(g.legal_moves().contains(&r.best));
+            assert!(r.info.nodes < 1_000_000, "{fen} depth {d} noise {noise}: {} nodes", r.info.nodes);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -319,14 +398,17 @@ fn perpetual_check_saves_a_lost_position() {
 }
 
 #[test]
-fn repetition_of_a_game_position_counts_as_a_draw() {
-    // White (lone rook) is lost, but the game history makes one rook move lead back to a
-    // position that already occurred: the search scores that move as a draw.
+fn repetition_of_game_positions_inside_the_search() {
+    // White (lone rook) is lost. A move that brings back a game position for the THIRD time
+    // draws by rule, so the search scores it 0; one that repeats a game position only for the
+    // second time does not end the game and must not be scored as a draw.
     for v in Variant::ALL {
         let f = fen("Ka1 Rk1 kf11 qe6 rd8", "w - 0 1");
         let fresh = game(&f, v);
         let lost = search(&fresh, &depth(4));
         assert!(lost.info.score < -300, "{v:?}: White is lost ({})", lost.info.score);
+        // Twofold: the start position stands for the second time; Rk2 would repeat the
+        // position after the first Rk2 only for the second time.
         let mut g = game(&f, v);
         for m in ["Rk2", "Ke10", "Rk1", "Kf11"] {
             assert!(g.play(m).is_some(), "{v:?} {m}");
@@ -334,8 +416,38 @@ fn repetition_of_a_game_position_counts_as_a_draw() {
         assert_eq!(g.position().board(), fresh.position().board());
         assert_eq!(g.status(), Status::Ongoing);
         let r = search(&g, &depth(4));
+        assert!(r.info.score < -300, "{v:?}: {} scored {} (a twofold repetition is no draw)", san(&g, r.best), r.info.score);
+        // Threefold: after Rk2 Ke10 Rk3 Kf11 twice, Rk2 reaches the position after the first
+        // Rk2 for the third time.
+        let mut g = game(&f, v);
+        for m in ["Rk2", "Ke10", "Rk3", "Kf11", "Rk2", "Ke10", "Rk3", "Kf11"] {
+            assert!(g.play(m).is_some(), "{v:?} {m}");
+        }
+        assert_eq!(g.status(), Status::Ongoing);
+        let r = search(&g, &depth(4));
         assert_eq!(san(&g, r.best), "Rk2", "{v:?}");
         assert_eq!(r.info.score, 0, "{v:?}");
+        assert!(g.make_move(r.best));
+        assert_eq!(g.status(), Status::DrawThreefold, "{v:?}");
+    }
+}
+
+#[test]
+fn a_twofold_with_the_game_history_does_not_hide_a_mate() {
+    // 1. Qb3 forces mate in two from this position (see mate_in_two_both_variants_and_colours).
+    // Reached from the game history below, the reply Qb3 Kc1 would recreate the loaded start
+    // position for only its second time, which is no draw: the mate must still be found.
+    let mut g = game("1/3/3p1/7/9/11/4R2K3/11/1Q5p3/11/2k8 w - 2 2", G);
+    for m in ["Qk7", "Kd2"] {
+        assert!(g.play(m).is_some(), "{m}");
+    }
+    let mut p = g.position().clone();
+    let starts = mating_starts(&mut p, 2);
+    assert!(!mate_in(&mut p, 1) && !starts.is_empty());
+    for d in [3, 4, 6] {
+        let r = search(&g, &depth(d));
+        assert!(starts.contains(&r.best), "depth {d}: {} does not mate in two", san(&g, r.best));
+        assert_eq!(r.info.score, MATE_SCORE - 3, "depth {d}");
     }
 }
 
@@ -394,6 +506,7 @@ fn always_returns_a_legal_move_under_tiny_limits() {
                 assert!(legal.contains(&r.best), "{v:?} {lim:?} {}: {}", g.fen(), r.best);
                 assert!(r.info.depth >= 1);
                 assert_eq!(r.info.pv.first(), Some(&r.best));
+                assert!(r.info.score.abs() < MATE_SCORE, "{v:?} {lim:?} {}: score {}", g.fen(), r.info.score);
             }
             let mv = legal[rng.below(legal.len())];
             assert!(g.make_move(mv));
@@ -418,6 +531,46 @@ fn time_limit_is_respected() {
         // Depth-bounded searches stop at the depth.
         let r = search(&g, &depth(3));
         assert_eq!(r.info.depth, 3);
+    }
+}
+
+#[test]
+fn time_limit_holds_even_when_depth_1_explodes() {
+    // A legal but artificial McCooey position with many queens: depth 1 alone needs about
+    // 10-16 million quiescence nodes (several seconds). A timed search must still stop near its
+    // limit and play the best root move searched so far, with and without noise.
+    let g = game("1/1P1/1Pq1p/1pNQq2/N2Q1p2n/3PPppQ3/p4n4P/2P3B2p1/4KP2q2/3PPn2p2/n1PP1kB4 w - 0 1", Variant::McCooey);
+    let legal = g.legal_moves();
+    let _ = search(&Game::new(G), &depth(1)); // the first search of a thread allocates the TT
+    for noise in [0u32, 250] {
+        let t0 = clock_ms();
+        let r = search(&g, &SearchLimits { max_depth: 1, time_ms: 300, noise_cp: noise, seed: 7 });
+        let took = clock_ms() - t0;
+        assert!(legal.contains(&r.best), "noise {noise}: {}", r.best);
+        assert!(took < 300.0 + 200.0, "noise {noise}: a 300 ms limit took {took:.0} ms");
+        assert_eq!(r.info.pv.first(), Some(&r.best));
+        assert!(r.info.depth >= 1);
+        assert!(r.info.score.abs() < MATE_SCORE);
+    }
+}
+
+#[test]
+fn timed_out_searches_report_a_valid_score() {
+    // Aspiration re-search: a move that failed high and then failed low kept being "the
+    // iteration's best", so a time-out right then played it with the score -INF (-32000,
+    // shown as a mate) instead of falling back to the last completed iteration. Short limits
+    // on a warm hash table in endgames hit that window in several percent of the searches.
+    for fen in ["1/2k/5/4P2/9/11/6KP3/8N2/11/11/11 b - 2 68", "1/2k/5/7/6r2/3p2p4/4p6/2p8/11/1n9/9K1 w - 6 67"] {
+        for v in Variant::ALL {
+            let g = game(fen, v);
+            let legal = g.legal_moves();
+            for i in 0..90u32 {
+                let r = search(&g, &SearchLimits { max_depth: 0, time_ms: 4 + i % 31, noise_cp: 0, seed: 0 });
+                assert!(legal.contains(&r.best));
+                assert!(r.info.score.abs() < MATE_SCORE, "{v:?} {fen} search {i}: score {}", r.info.score);
+                assert_eq!(r.info.pv.first(), Some(&r.best));
+            }
+        }
     }
 }
 
@@ -447,10 +600,15 @@ fn returns_no_move_when_the_game_is_over() {
         unsafe { std::ptr::copy_nonoverlapping(f.as_ptr(), buf, f.len()) };
         assert_eq!(hc_load_fen(h, buf, len), 1);
         hc_free(buf, len);
-        assert_eq!(hc_search(h, 3, 100, 0, 0), 0, "{f}");
         // SAFETY: the info buffer holds 38 i32s.
-        let info = unsafe { std::slice::from_raw_parts(hc_search_info_ptr(), 38) };
-        assert!(info.iter().all(|&x| x == 0));
+        let info = || unsafe { std::slice::from_raw_parts(hc_search_info_ptr(), 38) }.to_vec();
+        // A real search first, so that the zeroing below is actually tested.
+        let live = hc_new(v as u32);
+        assert_ne!(hc_search(live, 2, 0, 0, 0), 0);
+        hc_destroy(live);
+        assert!(info()[0] >= 1 && info()[5] >= 1);
+        assert_eq!(hc_search(h, 3, 100, 0, 0), 0, "{f}");
+        assert!(info().iter().all(|&x| x == 0), "{f}: {:?}", info());
         hc_destroy(h);
     }
     // Threefold repetition (knight shuffles).
@@ -554,7 +712,6 @@ fn noise_gives_legal_varied_and_reproducible_moves() {
                 let r = search(&g, &lim);
                 assert!(legal.contains(&r.best));
                 assert_eq!(search(&g, &lim).best, r.best, "same seed, same move");
-                assert!(r.info.score.abs() < 400, "reported score is the un-noised one: {}", r.info.score);
                 if !seen.contains(&r.best) {
                     seen.push(r.best);
                 }
@@ -565,6 +722,26 @@ fn noise_gives_legal_varied_and_reproducible_moves() {
         let r = search(&g, &SearchLimits { max_depth: 3, time_ms: 400, noise_cp: 40, seed: 3 });
         assert!(legal.contains(&r.best));
         assert!(r.info.depth >= 1);
+        // The reported score is the un-noised one. With noise 1000 the best noised score of
+        // the start moves is far above 400; the un-noised opening scores are small.
+        for d in [1, 2] {
+            for seed in 0..24 {
+                let r = search(&g, &SearchLimits { max_depth: d, time_ms: 0, noise_cp: 1000, seed });
+                assert!(r.info.score.abs() < 400, "{v:?} depth {d} seed {seed}: reported score {}", r.info.score);
+            }
+        }
+    }
+    // With a single legal move the noised search must report exactly the noise-free score.
+    let g = game("1/3/3k1/7/6p2/1p6p2/2Rp2P2p1/4P6/3P4qB1/6r1P2/1P5KRP1 w - 0 40", G);
+    assert_eq!(g.legal_moves().len(), 1);
+    let only = g.legal_moves()[0];
+    for d in 1..=4 {
+        let exact = search(&g, &depth(d)).info.score;
+        for seed in 0..8 {
+            assert_ne!(noise_offset(seed, only, 250), 0, "seed {seed}");
+            let r = search(&g, &SearchLimits { max_depth: d, time_ms: 0, noise_cp: 250, seed });
+            assert_eq!(r.info.score, exact, "depth {d} seed {seed}");
+        }
     }
 }
 

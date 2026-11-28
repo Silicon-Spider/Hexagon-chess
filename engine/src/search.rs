@@ -2,8 +2,11 @@
 //!
 //! **Algorithm.** Iterative deepening over a negamax principal-variation search (PVS) with
 //! aspiration windows (from depth 5), a transposition table, a quiescence search (captures,
-//! en passant and queen promotions with stand-pat, delta pruning and SEE pruning; all evasions
-//! when in check), check extension, null-move pruning (not in check, side to move has non-pawn
+//! en passant and queen promotions with stand-pat, delta pruning and SEE pruning; quiet queen
+//! promotions only onto cells the opponent cannot take; all evasions when in check within the
+//! first [`QS_CHECK_PLIES`] quiescence plies, stand-pat and noisy evasions deeper; a side with
+//! only king and pawns is tested for stalemate before standing pat), check extension,
+//! null-move pruning (not in check, side to move has non-pawn
 //! material, depth >= 3, never twice in a row), reverse futility pruning, futility and
 //! late-move pruning of quiet non-checking moves at shallow depth, SEE pruning of bad
 //! captures at shallow depth, and late-move reductions of quiet moves (re-searched at full
@@ -15,9 +18,10 @@
 //! quiet moves by history heuristic (with gravity and a malus for quiet moves that failed),
 //! losing captures, under-promotions.
 //!
-//! **Draws inside the search.** Any earlier occurrence of the current position within the
-//! halfmove-clock window — in the game history or on the search path (never across a null
-//! move) — scores 0, i.e. an in-search twofold repetition is a draw. The fifty-move rule
+//! **Draws inside the search.** Within the halfmove-clock window (never across a null move), a
+//! position scores 0 if it occurred earlier on the search path after the root (an in-search
+//! twofold repetition is a draw), or twice at or before the root (a threefold with the game
+//! history); a single earlier occurrence in the game history is not a draw. The fifty-move rule
 //! (clock >= 100) and the SPEC §2.1 insufficient-material list also score 0, unless the
 //! position is checkmate or stalemate (SPEC §6 precedence). Stalemate scores per variant: 0
 //! for McCooey, `-STALEMATE_VALUE` (-500) for the stalemated side under Gliński's ¾ rule.
@@ -30,9 +34,14 @@
 //! always completes. No new iteration is started after half of `time_ms` has elapsed. A legal
 //! move is always returned when one exists.
 //!
-//! **Noise** (`noise_cp > 0`, weaker levels): every root move is searched with a full window,
-//! a deterministic offset in `[-noise_cp, +noise_cp]` derived from `seed` and the move is
-//! added, and the maximum is played (its un-noised score is reported).
+//! **Noise** (`noise_cp > 0`, weaker levels): a deterministic offset in `[-noise_cp,
+//! +noise_cp]` derived from `seed` and the move is added to every root move's score unless
+//! that is a mate score, and the maximum is played (its un-noised score is reported). Mate
+//! scores are compared exactly and rank above (a win) or below (a loss) every other score, so
+//! the fastest mate and the longest defence are always chosen; the offset only breaks ties
+//! between equally fast mates. The first root move is searched with a full window; each later
+//! one first with a null window at the score it would need to beat the best so far, and with
+//! a full window only if it can (the move chosen is the same as with full windows throughout).
 //!
 //! **Transposition table.** 16 MiB of 2-entry buckets (16-byte entries), allocated on the first
 //! search (falling back to smaller sizes if the allocation fails) and kept in a `thread_local`
@@ -72,6 +81,10 @@ pub const TT_BYTES: usize = 16 << 20;
 
 const INF: i32 = 32000;
 const HISTORY_MAX: i32 = 16384;
+/// Quiescence plies within which an in-check node searches every evasion; deeper in-check
+/// nodes stand pat and search only noisy evasions (all evasions chained with checking
+/// captures could otherwise grow the quiescence tree without bound).
+const QS_CHECK_PLIES: u32 = 6;
 
 /// `hc_search` arguments.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -80,7 +93,7 @@ pub struct SearchLimits {
     pub max_depth: u32,
     /// 0 = unlimited (depth-bounded).
     pub time_ms: u32,
-    /// > 0: weaker play, root scores get a deterministic offset in `[-noise, +noise]`.
+    /// > 0: weaker play, non-mate root scores get a deterministic offset in `[-noise, +noise]`.
     pub noise_cp: u32,
     pub seed: u32,
 }
@@ -272,17 +285,32 @@ pub fn see_ge(pos: &Position, mv: Move, threshold: i32) -> bool {
     if mv.is_promotion() || mv.is_en_passant() {
         return threshold <= 0;
     }
-    let from = mv.from();
-    let to = mv.to();
-    let mut swap = SEE_VALUE[mv.captured()] - threshold;
+    let (from, to) = (mv.from(), mv.to());
+    see_swap(pos, to, pos.occupied() ^ bit(from) ^ bit(to), SEE_VALUE[mv.captured()], SEE_VALUE[mv.piece()], threshold)
+}
+
+/// True if the opponent could take a piece arriving on the target cell of the quiet move
+/// `mv`: it attacks the cell with something other than its king, or with its king while the
+/// mover does not defend the cell.
+fn promotion_cell_is_contested(pos: &Position, mv: Move) -> bool {
+    let them = pos.side_to_move() ^ 1;
+    let occ = pos.occupied() ^ bit(mv.from());
+    let att = pos.attackers_to(mv.to(), them, occ);
+    att & !pos.kind_bb(KING) != 0 || (att != 0 && pos.attackers_to(mv.to(), them ^ 1, occ) == 0)
+}
+
+/// The exchange on `to` after the side to move gained `gain` and left a piece worth `value`
+/// there (`occ`: the occupancy after that move): true if the side to move ends up at least
+/// `threshold` ahead when both sides keep recapturing, cheapest attacker first.
+fn see_swap(pos: &Position, to: usize, mut occ: Bitboard, gain: i32, value: i32, threshold: i32) -> bool {
+    let mut swap = gain - threshold;
     if swap < 0 {
         return false;
     }
-    swap = SEE_VALUE[mv.piece()] - swap;
+    swap = value - swap;
     if swap <= 0 {
         return true;
     }
-    let mut occ = pos.occupied() ^ bit(from) ^ bit(to);
     let mut stm = pos.side_to_move();
     let mut attackers = pos.attackers_to(to, WHITE, occ) | pos.attackers_to(to, BLACK, occ);
     let diag_sliders = pos.kind_bb(BISHOP) | pos.kind_bb(QUEEN);
@@ -337,7 +365,8 @@ impl Frame {
 
 struct RootMove {
     mv: Move,
-    /// Score of the last search of this move (exact in noise mode; `-INF` after a fail-low).
+    /// Score of the last search of this move (`-INF` after a fail-low; in noise mode exact for
+    /// moves that could beat the best so far, an upper bound for the others).
     score: i32,
     nodes: u64,
     pv: Vec<Move>,
@@ -356,6 +385,8 @@ struct Searcher<'t> {
     hashes: Vec<u64>,
     /// Repetition scans never look below this index (set past a null move).
     rep_floor: usize,
+    /// Index of the root position in `hashes` (entries after it are the search path).
+    root_idx: usize,
     root_moves: Vec<RootMove>,
     /// Index (into `root_moves`) of the best move of the current iteration so far.
     iter_best: Option<usize>,
@@ -383,6 +414,36 @@ pub fn noise_offset(seed: u32, mv: Move, noise: u32) -> i32 {
     }
     let r = mix(((seed as u64) << 32) | mv.key() as u64);
     (r % (2 * noise as u64 + 1)) as i32 - noise as i32
+}
+
+/// Noise-mode selection key of a root move (the largest is played): a non-mate score gets the
+/// noise offset added; mate scores are compared exactly (fastest win first, longest defence
+/// when every move is mated) and always rank above / below every non-mate score, the offset
+/// only breaking ties between equally fast mates. Without this, ±noise on scores only 2 cp
+/// apart per ply made weak levels pick a slower mate instead of an available mate in one.
+fn noise_key(score: i32, offset: i32) -> (i32, i32, i32) {
+    if score >= MATE_BOUND {
+        (2, score, offset)
+    } else if score <= -MATE_BOUND {
+        (0, score, offset)
+    } else {
+        (1, score.saturating_add(offset), 0)
+    }
+}
+
+/// The largest score whose noise key (with offset `off`) does not exceed `bk`: a root move
+/// can only beat the best key `bk` if its score is above this threshold.
+fn noise_threshold(bk: (i32, i32, i32), off: i32) -> i32 {
+    match bk {
+        (1, v, _) => v.saturating_sub(off).clamp(-MATE_BOUND, MATE_BOUND - 1),
+        (_, m, t) => {
+            if off > t {
+                m - 1
+            } else {
+                m
+            }
+        }
+    }
 }
 
 /// `2 * atanh(z)` by its power series (|z| <= 1/3 here, so 40 terms are plenty).
@@ -448,6 +509,7 @@ impl<'t> Searcher<'t> {
         let stalemate_rule = pos.variant().stalemate_rule();
         let mut hashes = Vec::with_capacity(game.hash_history().len() + MAX_PLY + 2);
         hashes.extend_from_slice(game.hash_history());
+        let root_idx = hashes.len() - 1;
         Searcher {
             pos,
             tt,
@@ -459,6 +521,7 @@ impl<'t> Searcher<'t> {
             counter: Box::new([[Move::NONE; NUM_CELLS]; 7]),
             hashes,
             rep_floor: 0,
+            root_idx,
             root_moves: Vec::new(),
             iter_best: None,
             root_depth: 1,
@@ -495,9 +558,18 @@ impl<'t> Searcher<'t> {
         }
     }
 
+    /// True if the side to move has a legal move. Generates into this ply's frame (heap), never
+    /// into a stack [`MoveList`]: this runs on the recursive search path, where a stack list
+    /// per ply would exhaust the wasm stack. Only call it where `frames[ply].moves` is free.
+    #[inline(never)]
+    fn has_move(&mut self, ply: usize) -> bool {
+        self.pos.gen_legal(&mut self.frames[ply].moves);
+        !self.frames[ply].moves.is_empty()
+    }
+
     /// 0 for a draw by rule, unless the position is actually checkmate or stalemate.
-    fn draw_unless_terminal(&self, ply: usize, in_check: bool) -> i32 {
-        if self.pos.has_legal_move() {
+    fn draw_unless_terminal(&mut self, ply: usize, in_check: bool) -> i32 {
+        if self.has_move(ply) {
             0
         } else if in_check {
             -(MATE_SCORE - ply as i32)
@@ -506,18 +578,28 @@ impl<'t> Searcher<'t> {
         }
     }
 
-    /// True if the current position occurred before within the halfmove-clock window (same
-    /// side to move), in the game history or on the search path.
+    /// True if the current position counts as a draw by repetition (same side to move, within
+    /// the halfmove-clock window, never across a null move): one earlier occurrence on the
+    /// search path after the root, or two earlier occurrences at or before the root (a real
+    /// threefold with the game history). A single earlier occurrence in the game history is
+    /// not a draw — the game would go on — so it must not cut a real line short.
     #[inline]
     fn is_repetition(&self) -> bool {
         let n = self.hashes.len() - 1;
         let cur = self.hashes[n];
         let lo = n.saturating_sub(self.pos.halfmove_clock() as usize).max(self.rep_floor);
         let mut i = n;
+        let mut at_or_before_root = 0;
         while i >= lo + 2 {
             i -= 2;
             if self.hashes[i] == cur {
-                return true;
+                if i > self.root_idx {
+                    return true;
+                }
+                at_or_before_root += 1;
+                if at_or_before_root >= 2 {
+                    return true;
+                }
             }
         }
         false
@@ -620,7 +702,8 @@ impl<'t> Searcher<'t> {
 
     // -- quiescence -----------------------------------------------------------------------
 
-    fn qsearch(&mut self, ply: usize, mut alpha: i32, beta: i32) -> i32 {
+    /// `qply` counts the quiescence plies above this node (0 at the main-search horizon).
+    fn qsearch(&mut self, ply: usize, mut alpha: i32, beta: i32, qply: u32) -> i32 {
         self.tick();
         if self.stop {
             return 0;
@@ -630,7 +713,7 @@ impl<'t> Searcher<'t> {
             return if in_check { 0 } else { eval::evaluate_stm(&self.pos) };
         }
 
-        if in_check {
+        if in_check && qply < QS_CHECK_PLIES {
             // All evasions; no stand-pat.
             self.pos.gen_legal(&mut self.frames[ply].moves);
             let n = self.frames[ply].moves.len();
@@ -643,7 +726,7 @@ impl<'t> Searcher<'t> {
                 let mv = self.pick(ply, i);
                 self.frames[ply].mv = mv;
                 let u = self.pos.make(mv);
-                let score = -self.qsearch(ply + 1, -beta, -alpha);
+                let score = -self.qsearch(ply + 1, -beta, -alpha, qply + 1);
                 self.pos.unmake(mv, &u);
                 if self.stop {
                     return 0;
@@ -661,6 +744,15 @@ impl<'t> Searcher<'t> {
             return best;
         }
 
+        // Deep in-check nodes are treated like quiet ones (stand pat, noisy evasions only), so
+        // mate must be detected here; and a side with only king and pawns can be stalemated at
+        // the horizon, which stand-pat would score as material instead of the SPEC §10
+        // stalemate value. Both need the full legal move list (filtered to the noisy moves
+        // below); other nodes generate only the noisy moves.
+        let full = in_check || !self.pos.has_non_pawn_material(self.pos.side_to_move());
+        if full && !self.has_move(ply) {
+            return if in_check { -(MATE_SCORE - ply as i32) } else { self.stalemated(ply) };
+        }
         if self.pos.is_insufficient_material() {
             return 0;
         }
@@ -671,7 +763,21 @@ impl<'t> Searcher<'t> {
         if stand > alpha {
             alpha = stand;
         }
-        self.pos.gen_legal_noisy(&mut self.frames[ply].moves);
+        if full {
+            // Same moves, same order as gen_legal_noisy.
+            let f = &mut self.frames[ply].moves;
+            let mut k = 0;
+            for i in 0..f.len() {
+                let m = f[i];
+                if m.is_noisy() {
+                    f[k] = m;
+                    k += 1;
+                }
+            }
+            f.truncate(k);
+        } else {
+            self.pos.gen_legal_noisy(&mut self.frames[ply].moves);
+        }
         let n = self.frames[ply].moves.len();
         {
             let f = &mut self.frames[ply];
@@ -698,10 +804,17 @@ impl<'t> Searcher<'t> {
                 if !see_ge(&self.pos, mv, 0) {
                     continue;
                 }
+            } else if !mv.is_capture() && promotion_cell_is_contested(&self.pos, mv) {
+                // A quiet queen promotion onto a cell the opponent can take is not searched
+                // here (the main search still tries it). Searching every such promotion at
+                // every quiescence node made the tree explode with several passed pawns; a
+                // static-exchange test is not enough, as promotions defended by other pawns or
+                // queens still multiply.
+                continue;
             }
             self.frames[ply].mv = mv;
             let u = self.pos.make(mv);
-            let score = -self.qsearch(ply + 1, -beta, -alpha);
+            let score = -self.qsearch(ply + 1, -beta, -alpha, qply + 1);
             self.pos.unmake(mv, &u);
             if self.stop {
                 return 0;
@@ -753,7 +866,7 @@ impl<'t> Searcher<'t> {
             depth += 1;
         }
         if depth <= 0 {
-            return self.qsearch(ply, alpha, beta);
+            return self.qsearch(ply, alpha, beta, 0);
         }
 
         let key = self.tt_key();
@@ -784,9 +897,13 @@ impl<'t> Searcher<'t> {
         let improving = !in_check && ply >= 2 && static_eval > self.frames[ply - 2].eval;
 
         if !pv_node && !in_check && !is_mate_score(beta) {
-            // Reverse futility pruning.
+            // Reverse futility pruning (a side with only king and pawns may be stalemated, so
+            // check that it can move before trusting the static eval).
             if depth <= 6 && static_eval - 90 * (depth - improving as i32) >= beta {
-                return static_eval;
+                if self.pos.has_non_pawn_material(us) || self.has_move(ply) {
+                    return static_eval;
+                }
+                return self.stalemated(ply);
             }
             // Null-move pruning.
             if null_ok && depth >= 3 && static_eval >= beta && self.pos.has_non_pawn_material(us) {
@@ -931,6 +1048,8 @@ impl<'t> Searcher<'t> {
 
     fn search_root(&mut self, depth: i32, mut alpha: i32, beta: i32) -> i32 {
         let mut best = -INF;
+        // Noise mode: the best selection key (see `noise_key`) among the moves scored so far.
+        let mut best_key: Option<(i32, i32, i32)> = None;
         for i in 0..self.root_moves.len() {
             let mv = self.root_moves[i].mv;
             let nodes_before = self.nodes;
@@ -938,8 +1057,23 @@ impl<'t> Searcher<'t> {
             self.frames[0].mv = mv;
             self.hashes.push(self.pos.hash());
             self.pv_len[1] = 1;
+            let off = noise_offset(self.seed, mv, self.noise);
             let score = if self.noise > 0 {
-                -self.negamax(depth - 1, 1, -INF, INF, true, true)
+                match best_key {
+                    None => -self.negamax(depth - 1, 1, -INF, INF, true, true),
+                    Some(bk) => {
+                        // Only whether this move can beat the best key so far matters, so test
+                        // that with a null window and get the exact score only if it can (a
+                        // move that fails low keeps its upper bound, whose key is <= bk).
+                        let a = noise_threshold(bk, off);
+                        let mut s = -self.negamax(depth - 1, 1, -a - 1, -a, false, true);
+                        if s > a && !self.stop {
+                            self.pv_len[1] = 1;
+                            s = -self.negamax(depth - 1, 1, -INF, INF, true, true);
+                        }
+                        s
+                    }
+                }
             } else if i == 0 {
                 -self.negamax(depth - 1, 1, -beta, -alpha, true, true)
             } else {
@@ -958,6 +1092,12 @@ impl<'t> Searcher<'t> {
             let child_pv_end = self.pv_len[1].clamp(1, MAX_PLY);
             let rm = &mut self.root_moves[i];
             rm.nodes += self.nodes - nodes_before;
+            if self.noise > 0 {
+                let k = noise_key(score, off);
+                if best_key.is_none_or(|bk| k > bk) {
+                    best_key = Some(k);
+                }
+            }
             if self.noise > 0 || score > alpha {
                 rm.score = score;
                 rm.pv.clear();
@@ -966,6 +1106,12 @@ impl<'t> Searcher<'t> {
                 rm.pv.extend_from_slice(&self.pv[1][1..take]);
             } else {
                 rm.score = -INF;
+                // A re-search after an aspiration fail-high rotated this move to the front and
+                // `iter_best` still points at it: it no longer has a valid score, so a time-out
+                // must fall back to the last completed iteration instead of playing it with -INF.
+                if self.iter_best == Some(i) {
+                    self.iter_best = None;
+                }
             }
             if score > best {
                 best = score;
@@ -1028,10 +1174,15 @@ impl<'t> Searcher<'t> {
         let mut completed = 0u32;
         let mut prev_score = 0;
         let single = self.root_moves.len() == 1;
+        // The root's static eval, which ply-2 nodes compare against for `improving`.
+        self.frames[0].eval = if self.pos.in_check() { -INF } else { eval::evaluate_stm(&self.pos) };
 
         for depth in 1..=max_depth {
             self.root_depth = depth as i32;
-            self.check_time = time_ms > 0 && depth > 1;
+            // Timed searches may stop at any depth, including depth 1: a loaded position with
+            // many queens can make even depth 1 take seconds (capture chains in quiescence).
+            // A stop during depth 1 plays the best root move searched so far (below).
+            self.check_time = time_ms > 0;
             self.iter_best = None;
             for rm in self.root_moves.iter_mut() {
                 rm.nodes = 0;
@@ -1049,17 +1200,33 @@ impl<'t> Searcher<'t> {
                         best_score = rm.score;
                         best_pv = rm.pv.clone();
                     }
+                } else if completed == 0 {
+                    // Stopped during depth 1 in noise mode: pick among the root moves that
+                    // were scored before the stop (none scored: keep the first ordered move).
+                    let mut bk = None;
+                    for rm in self.root_moves.iter().filter(|rm| rm.score > -INF) {
+                        let k = noise_key(rm.score, noise_offset(self.seed, rm.mv, self.noise));
+                        if bk.is_none_or(|b| k > b) {
+                            bk = Some(k);
+                            best = rm.mv;
+                            best_score = rm.score;
+                            best_pv = rm.pv.clone();
+                        }
+                    }
+                }
+                if best_pv.first() != Some(&best) {
+                    best_pv = vec![best];
                 }
                 break;
             }
             completed = depth;
             let bi = if self.noise > 0 {
                 let mut bi = 0;
-                let mut bv = i32::MIN;
+                let mut bk = (i32::MIN, i32::MIN, i32::MIN);
                 for (i, rm) in self.root_moves.iter().enumerate() {
-                    let v = rm.score + noise_offset(self.seed, rm.mv, self.noise);
-                    if v > bv {
-                        bv = v;
+                    let k = noise_key(rm.score, noise_offset(self.seed, rm.mv, self.noise));
+                    if k > bk {
+                        bk = k;
                         bi = i;
                     }
                 }
@@ -1102,7 +1269,9 @@ impl<'t> Searcher<'t> {
         SearchResult {
             best,
             info: SearchInfo {
-                depth: completed,
+                // A search stopped during depth 1 still reports depth 1 (its move came from a
+                // partial depth-1 iteration), so a successful search always reports >= 1.
+                depth: completed.max(1),
                 score: best_score,
                 nodes: self.nodes,
                 elapsed_ms: elapsed.min(u32::MAX as f64) as u32,
@@ -1162,5 +1331,26 @@ mod tests {
             }
         }
         assert_eq!((LMR[3][3], LMR[10][20], LMR[63][63]), (1, 3, 8));
+    }
+
+    #[test]
+    fn noise_keys_and_thresholds() {
+        // Mates rank above / below every noised score, and compare exactly.
+        assert!(noise_key(MATE_BOUND, -250) > noise_key(MATE_BOUND - 1, 250));
+        assert!(noise_key(MATE_SCORE - 1, -9) > noise_key(MATE_SCORE - 3, 9));
+        assert!(noise_key(-MATE_BOUND, 250) < noise_key(-MATE_BOUND + 1, -250));
+        assert!(noise_key(MATE_SCORE - 3, 5) > noise_key(MATE_SCORE - 3, 4));
+        assert!(noise_key(100, 50) > noise_key(120, 20) && noise_key(100, 50) == noise_key(130, 20));
+        // The threshold is the largest score whose key does not beat the best key.
+        let scores: Vec<i32> = (-MATE_SCORE..=MATE_SCORE).step_by(97).chain([-MATE_BOUND, MATE_BOUND, -MATE_BOUND + 1, MATE_BOUND - 1, 0, 29999, -29999]).collect();
+        for &bs in &scores {
+            for bo in [-250, -3, 0, 7, 250] {
+                let bk = noise_key(bs, bo);
+                for off in [-250, -7, 0, 3, 250] {
+                    let a = noise_threshold(bk, off);
+                    assert!(noise_key(a, off) <= bk && noise_key(a + 1, off) > bk, "{bs} {bo} {off}: {a}");
+                }
+            }
+        }
     }
 }

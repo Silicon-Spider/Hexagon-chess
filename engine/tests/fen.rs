@@ -136,6 +136,30 @@ fn black_to_move_and_counters_round_trip() {
 }
 
 #[test]
+fn the_engine_always_reads_back_the_fen_it_writes() {
+    // The parser takes counters up to 999999999; play may carry the fullmove number past a
+    // loaded 999999999, and the FEN written then must still load (it is capped, as a
+    // display value only — the counter does not affect any rule).
+    let start = Variant::Glinski.start_fen().replace(" w - 0 1", "");
+    for (side, plies) in [("b", 1), ("w", 2)] {
+        let mut g = Game::from_fen(&format!("{start} {side} - 0 999999999"), Variant::Glinski).unwrap();
+        for _ in 0..plies {
+            let mv = g.legal_moves()[0];
+            assert!(g.make_move(mv));
+        }
+        assert_eq!(g.position().fullmove_number(), 1_000_000_000);
+        let f = g.fen();
+        assert!(f.ends_with(" 999999999"), "{f}");
+        assert!(Game::from_fen(&f, Variant::Glinski).is_ok(), "{f}");
+        assert!(g.undo());
+    }
+    // The cap is exactly the parser's limit.
+    let ok = format!("{start} w - 999999999 999999999");
+    assert_eq!(Position::from_fen(&ok, Variant::Glinski).unwrap().to_fen(), ok);
+    assert!(Position::from_fen(&format!("{start} w - 0 1000000000"), Variant::Glinski).is_err());
+}
+
+#[test]
 fn ep_field_semantics() {
     let v = Variant::Glinski;
     // Output: written whenever the previous move was a double step, even without a capture.

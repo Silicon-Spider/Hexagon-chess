@@ -21,7 +21,7 @@ function sanNodes(san) {
 export class Panel {
   /**
    * handlers: onJump(ply), onNav('first'|'prev'|'next'|'last'), onFlip(), onUndo(),
-   * onRedo(), onPause(), onPosition(), onResume()
+   * onRedo(), onPause(), onPosition(), onResume(), onTypedMove(text) → '' or why not
    */
   constructor(handlers) {
     this.h = handlers;
@@ -69,6 +69,23 @@ export class Panel {
       const btn = e.target.closest('[data-ply]');
       if (btn) this.h.onJump(Number(btn.dataset.ply));
     });
+    // Typed moves (keyboard and screen-reader play). The field stays enabled while the
+    // computer thinks (disabling it would drop the focus); the handler explains a refusal.
+    const form = $('#move-form');
+    const input = $('#move-input');
+    const msg = $('#move-msg');
+    if (form && input && msg) {
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const why = this.h.onTypedMove ? this.h.onTypedMove(input.value) : '';
+        msg.textContent = why || '';
+        msg.dataset.kind = why ? 'error' : '';
+        if (!why) input.value = '';
+      });
+      input.addEventListener('input', () => {
+        msg.textContent = '';
+      });
+    }
     this.lastMovesKey = '';
     this.currentMove = null;
     this.currentPly = 0;
@@ -133,7 +150,9 @@ export class Panel {
     node.querySelector('.player-name').textContent = p.name;
     node.querySelector('.player-sub').textContent = p.sub || '';
     const caps = node.querySelector('.player-captures');
-    const key = p.captured.join(',');
+    // The icons are drawn in the victims' colour, so the key includes the row's side: a flip
+    // swaps the sides of the two rows, and their lists may be equal.
+    const key = `${p.side}|${p.captured.join(',')}`;
     if (caps.dataset.key !== key) {
       caps.dataset.key = key;
       caps.innerHTML = '';
@@ -151,11 +170,19 @@ export class Panel {
     node.querySelector('.player-adv').textContent = p.adv || '';
   }
 
+  /** Remove the move field's message (e.g. a refusal) once it no longer applies. */
+  clearMoveMessage() {
+    const msg = $('#move-msg');
+    if (msg) msg.textContent = '';
+  }
+
   _renderMoves(m) {
     const list = this.r.moveList;
-    const key = `${m.firstNumber}|${m.firstColor}|${m.ply}|${m.sans.join(' ')}`;
+    // The empty-list text depends on the mode and the result, not only on the moves.
+    const key = `${m.firstNumber}|${m.firstColor}|${m.ply}|${m.sans.length ? '' : m.emptyText || ''}|${m.sans.join(' ')}`;
     if (key === this.lastMovesKey) return;
     this.lastMovesKey = key;
+    this.clearMoveMessage(); // a refusal of a typed move is stale once the game moves on
     list.innerHTML = '';
     this.currentMove = null;
     this.currentPly = m.ply;

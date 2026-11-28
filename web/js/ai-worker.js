@@ -46,8 +46,12 @@ function readInfo() {
 }
 
 function runSearch(msg) {
-  var g = hc.hc_new(msg.variant >>> 0) >>> 0;
-  if (!g) throw new Error('invalid variant ' + msg.variant);
+  // Reject anything but a variant index: wasm would coerce a missing, string or fractional
+  // variant to 0 (Gliński) and search under the wrong rules.
+  var v = msg.variant;
+  if (!Number.isInteger(v) || v < 0 || v >= hc.hc_variant_count() >>> 0) throw new Error('invalid variant ' + String(v));
+  var g = hc.hc_new(v) >>> 0;
+  if (!g) throw new Error('invalid variant ' + String(v));
   try {
     if (msg.startFen && !loadFen(g, msg.startFen)) throw new Error('start FEN rejected: ' + msg.startFen);
     var moves = msg.moves || [];

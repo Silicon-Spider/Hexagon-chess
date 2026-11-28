@@ -57,7 +57,7 @@ const PAWN_RULES = {
 const L = '<span class="file-l">l</span>';
 
 const PIECE_TEXT = [
-  { type: 6, name: 'King', text: 'One step in any of the <b>12</b> directions: to the 6 edge-neighbours or the 6 corner-neighbours. There is no castling, and kings can never stand side by side.' },
+  { type: 6, name: 'King', text: 'One step in any of the <b>12</b> directions: to the 6 edge-neighbours or the 6 corner-neighbours. There is no castling, and the two kings can never be neighbours, not even corner to corner.' },
   { type: 5, name: 'Queen', text: 'Slides any distance in all 12 directions — a rook and a bishop combined.' },
   { type: 4, name: 'Rook', text: 'Slides any distance straight through cell <b>edges</b>, in 6 directions.' },
   { type: 3, name: 'Bishop', text: 'Slides any distance diagonally through cell <b>corners</b>, in 6 directions. A bishop never changes colour, so each side has three — one per colour.' },
@@ -170,8 +170,9 @@ export function rulesHtml({ variant, name, startFen, stalemateRule }) {
 
     <h3>Notation &amp; controls</h3>
     <ul>
-      <li>Moves are written in algebraic notation: <code>Nf3</code>, <code>exd5</code>, <code>f11=Q+</code>, <code>Qxf9#</code>. Coordinate input like <code>e4e5</code> or <code>f10-f11=Q</code> works too.</li>
+      <li>Moves are written in algebraic notation: <code>Nf3</code>, <code>exd5</code>, <code>f11=Q+</code>, <code>Qxf9#</code>.</li>
       <li>Click a piece and then a highlighted cell, or drag the piece. Dots mark quiet moves, rings mark captures.</li>
+      <li>Or type the move in the field under the move list and press <kbd>Enter</kbd>: in algebraic notation, or as coordinates like <code>e4e5</code> or <code>f10-f11=Q</code>.</li>
     </ul>
     <table class="keys">
       <tbody>

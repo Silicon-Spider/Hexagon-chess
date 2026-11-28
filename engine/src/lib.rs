@@ -52,15 +52,17 @@
 //! * make/unmake: `let u = pos.make(mv); … pos.unmake(mv, &u);` ([`Undo`] is 16 bytes;
 //!   `mv` must have been generated for this position). Null move: `make_null()` /
 //!   `unmake_null(&u)` (not when in check).
-//! * generation into a stack [`MoveList`] (capacity 512, derefs to `[Move]`, cleared
-//!   first): `gen_legal(&mut list)`, `gen_legal_noisy` (captures, en passant and all
-//!   promotions incl. quiet ones — filter under-promotions yourself if wanted),
+//! * generation into a [`MoveList`] (capacity [`MAX_MOVES`] = 2112, enough for any
+//!   position; about 8 KiB, so keep lists off the stack of recursive code; derefs to
+//!   `[Move]`, cleared first): `gen_legal(&mut list)`, `gen_legal_noisy` (captures, en
+//!   passant and all promotions incl. quiet ones — filter under-promotions yourself if wanted),
 //!   `gen_pseudo`, `gen_pseudo_noisy` (+ `is_legal(&mut self, mv)` to filter),
 //!   `legal_moves()` (returns a list), `has_legal_move()`.
 //! * attacks: `in_check()`, `checkers()`, `is_attacked(cell, by_color)`,
 //!   `is_attacked_occ(cell, by, occ)`, `attackers_to(cell, by, occ)` (for SEE),
 //!   `pinned_pieces(king_cell, color, occ)`, `gives_check(&mut self, mv)`.
-//! * `perft(depth)` (bulk-counted), `perft_full`, `perft_divide`.
+//! * `perft(depth)` (bulk-counted; one stack list per level, so `hc_perft` caps the depth at
+//!   [`MAX_PERFT_DEPTH`]), `perft_full`, `perft_divide`.
 //!
 //! **Game** ([`Game`]): `position()`, `variant()`, `hash_history()` (hash of every position
 //! since the game's start position, current one last — use with `halfmove_clock()` for
@@ -429,13 +431,24 @@ pub extern "C" fn hc_history_san(g: *mut Game, i: u32) -> u32 {
     }
 }
 
+/// Deepest `hc_perft`. Each level keeps a [`MoveList`] on the 1 MiB wasm stack, so a much
+/// deeper call would overflow it and trap (leaving the instance unusable); anything beyond
+/// about depth 8 could not finish anyway.
+pub const MAX_PERFT_DEPTH: u32 = 32;
+
+/// Leaf count of the legal move tree to `depth`; 0 for a null handle or a depth above
+/// [`MAX_PERFT_DEPTH`].
 #[no_mangle]
 pub extern "C" fn hc_perft(g: *mut Game, depth: u32) -> u64 {
+    if depth > MAX_PERFT_DEPTH {
+        return 0;
+    }
     game_ref(g).map_or(0, |game| game.position().clone().perft(depth))
 }
 
-/// Static evaluation in centipawns from WHITE's point of view ([`eval::evaluate`]; the
-/// search's tempo bonus is not included, so both start positions evaluate to 0).
+/// Static evaluation in centipawns from WHITE's point of view ([`eval::evaluate`], clamped
+/// to ±[`eval::EVAL_LIMIT`]; the search's tempo bonus is not included, so both start
+/// positions evaluate to 0).
 #[no_mangle]
 pub extern "C" fn hc_eval(g: *mut Game) -> i32 {
     game_ref(g).map_or(0, |game| eval::evaluate(game.position()))
@@ -446,7 +459,9 @@ pub extern "C" fn hc_eval(g: *mut Game) -> i32 {
 /// modified. `max_depth` 0 = unlimited (time-bounded), `time_ms` 0 = unlimited
 /// (depth-bounded); both 0 = depth [`search::MAX_DEPTH`] capped at
 /// [`search::DEFAULT_TIME_MS`] ms. Depth 1 always completes, so a move is returned even if
-/// the time runs out. `noise_cp` > 0 plays deliberately weaker (deterministic per `seed`).
+/// the time runs out. `noise_cp` > 0 plays deliberately weaker (deterministic per `seed`):
+/// non-mate root scores get an offset in `[-noise_cp, +noise_cp]`, mate scores are compared
+/// exactly (see the [`search`] module doc).
 /// Depth-bounded searches (`time_ms` 0) are fully deterministic.
 #[no_mangle]
 pub extern "C" fn hc_search(g: *mut Game, max_depth: u32, time_ms: u32, noise_cp: u32, seed: u32) -> u32 {

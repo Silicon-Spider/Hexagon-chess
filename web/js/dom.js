@@ -38,7 +38,14 @@ export function h(tag, attrs, ...children) {
   return node;
 }
 
-/** Copy text to the clipboard; falls back to a hidden textarea + execCommand. */
+/**
+ * Copy text to the clipboard. Uses the async Clipboard API where it is available (secure
+ * contexts); otherwise falls back to execCommand('copy') with the text supplied through the
+ * copy event. The fallback needs no helper element or selection, so it also works while a
+ * modal dialog makes the rest of the page inert. execCommand's return value alone is not
+ * trusted (Chromium reports success even when nothing was copied): the result is true only
+ * if the copy event really carried the text.
+ */
 export async function copyText(text) {
   try {
     if (navigator.clipboard && globalThis.isSecureContext) {
@@ -48,20 +55,20 @@ export async function copyText(text) {
   } catch (e) {
     /* fall through */
   }
+  let written = false;
+  const onCopy = (e) => {
+    if (!e.clipboardData) return;
+    e.clipboardData.setData('text/plain', String(text));
+    e.preventDefault();
+    written = true;
+  };
+  document.addEventListener('copy', onCopy, true);
   try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.setAttribute('readonly', '');
-    ta.style.position = 'fixed';
-    ta.style.top = '-1000px';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
+    return document.execCommand('copy') && written;
   } catch (e) {
     return false;
+  } finally {
+    document.removeEventListener('copy', onCopy, true);
   }
 }
 
@@ -101,12 +108,26 @@ export function anyDialogOpen() {
   return $$('dialog').some((d) => d.open);
 }
 
-/** Close a dialog when its backdrop (the area outside the dialog box) is clicked. */
+/**
+ * Close a dialog when its backdrop (the area outside the dialog box) is clicked. It closes on
+ * the click, not on the press: on touch screens the tap's click event follows pointerdown,
+ * and closing earlier would let that click land on whatever control lies under the finger
+ * (Undo, a move in the list…). Closing only when both the press and the click were outside
+ * the box also keeps the dialog open after a drag that starts or ends inside it.
+ */
 export function closeOnBackdrop(dlg) {
-  dlg.addEventListener('pointerdown', (e) => {
-    if (e.target !== dlg) return;
+  const outside = (e) => {
+    if (e.target !== dlg) return false;
     const r = dlg.getBoundingClientRect();
-    const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
-    if (!inside) closeDialog(dlg, 'cancel');
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let downOutside = false;
+  dlg.addEventListener('pointerdown', (e) => {
+    downOutside = outside(e);
+  });
+  dlg.addEventListener('click', (e) => {
+    const close = downOutside && outside(e);
+    downOutside = false;
+    if (close) closeDialog(dlg, 'cancel');
   });
 }

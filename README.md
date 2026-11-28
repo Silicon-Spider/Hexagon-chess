@@ -11,6 +11,8 @@ plain HTML, CSS, JavaScript and SVG.
   undo and redo, a clickable move list, flip board, and copy or load a position as FEN.
   You can also export the game, view a "How to play" guide for each variant, and use the
   app on a phone.
+- Moves can also be typed (`Nhf8`, `e4e5`, `f10-f11=Q`) in the field under the move list,
+  so the game is playable from the keyboard or a screen reader.
 - The computer thinks in a Web Worker, so the page stays responsive.
 - Choose from four board themes plus light/dark mode, and optional synthesised sounds.
   The current game and your settings survive a reload.
@@ -131,7 +133,8 @@ more within a second.
 | 7 | Master | 5 s per move |
 | 8 | Grandmaster | 9 s per move |
 
-Levels 3–6 also have a safety time cap (0.4–2.5 s). Timed searches stop starting new
+Levels 1–6 also have a safety time cap (0.4–2.5 s), which only matters in freakish
+positions (for example a loaded FEN with many queens). Timed searches stop starting new
 iterations after half their budget, so a move at level 7 or 8 usually takes 50–100 % of
 the listed time.
 
@@ -203,6 +206,7 @@ node tools/difftest.mjs --full   # ~90 s: a larger engine-vs-reference compariso
    - exact legal-move sets, FENs after every move, status and perft;
    - lockstep random games;
    - synthetic positions, including which FENs each one accepts.
+5. **`tools/tooling-tests.mjs`**, tests of the dev server and the single-file bundler.
 
 Perft from the start position:
 

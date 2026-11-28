@@ -23,12 +23,19 @@
 // keyboard choice); undo / redo / arrow keys / move-list clicks; reload persistence; the fool's
 // mate with its game-over dialog; the computer at levels 1, 4 and 7 answering legally and in
 // time from a Web Worker (a Blob worker in the single-file build) while the page keeps
-// responding; cancelled searches never landing; the demo pausing; mouse click-to-move and
-// drag-and-drop; touch taps and drags; no horizontal scrolling at 360 and 390 px, also with
-// every dialog open; the four board themes; light and dark. Screenshots are saved for a human
-// look. Every move the page shows is replayed through a separate copy of the engine in Node.
+// responding; cancelled searches never landing (also ← / → with nothing to step to); the
+// mate readout; the demo pausing; mouse click-to-move and drag-and-drop (Escape or a dialog
+// key mid-drag drops nothing; hover hides legal moves when they are hidden); touch taps and
+// drags, pinches that play nothing, dialog backdrops that swallow the tap; typed moves;
+// export while reviewing; the FEN dialog's error reasons, live refresh and copy fallback;
+// restoring corrupt or tampered storage; captured pieces after a flip; no horizontal
+// scrolling at 360 and 390 px, also with every dialog open; desktop windows that do not
+// scroll the page; the whole board on screen on
+// landscape phones and short windows; the four board themes; light and dark. Screenshots are
+// saved for a human look. Every move the page shows is replayed through a separate copy of
+// the engine in Node.
 // Exit code 0 = every check passed.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -92,13 +99,38 @@ function findBrowser() {
   return candidates.find((p) => p && fs.existsSync(p)) || null;
 }
 
+const PROFILE_PREFIX = 'hexchess-e2e-profile-';
+
+/**
+ * Delete browser profiles that earlier runs could not remove (a run killed outright, or a
+ * profile still locked when the run ended). Only folders older than an hour are touched, so
+ * a run going on in parallel keeps its own.
+ */
+function pruneStaleProfiles(tmpBase) {
+  let names = [];
+  try {
+    names = fs.readdirSync(tmpBase).filter((n) => n.startsWith(PROFILE_PREFIX));
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const dir = path.join(tmpBase, name);
+    try {
+      if (Date.now() - fs.statSync(dir).mtimeMs > 3600e3) fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      /* still in use or already gone */
+    }
+  }
+}
+
 /** Start a headless browser with a private profile; resolves once its DevTools port is open. */
 async function launchBrowser() {
   const exe = findBrowser();
   if (!exe) throw new Error('no Chrome / Chromium / Edge found: pass --chrome <path> or set CHROME_PATH');
   const tmpBase = path.resolve(option('tmp', os.tmpdir()));
   fs.mkdirSync(tmpBase, { recursive: true });
-  const profile = fs.mkdtempSync(path.join(tmpBase, 'hexchess-e2e-profile-'));
+  pruneStaleProfiles(tmpBase);
+  const profile = fs.mkdtempSync(path.join(tmpBase, PROFILE_PREFIX));
   const args = [
     '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-default-apps',
     '--disable-extensions', '--disable-component-update', '--disable-sync', '--mute-audio', '--password-store=basic',
@@ -112,7 +144,10 @@ async function launchBrowser() {
   proc.on('error', () => { exited = true; });
   let wsUrl = null;
   for (let i = 0; i < 300 && !wsUrl; i++) {
-    if (exited) throw new Error(`${exe} exited during start-up`);
+    if (exited) {
+      await closeBrowser({ exe, proc, profile, exited: () => true }, null);
+      throw new Error(`${exe} exited during start-up`);
+    }
     try {
       const [port, wsPath] = fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split(/\r?\n/);
       if (port && wsPath) wsUrl = `ws://127.0.0.1:${port.trim()}${wsPath.trim()}`;
@@ -121,35 +156,59 @@ async function launchBrowser() {
     }
     if (!wsUrl) await sleep(50);
   }
+  const browser = { exe, proc, profile, wsUrl, exited: () => exited };
   if (!wsUrl) {
-    proc.kill();
+    await closeBrowser(browser, null);
     throw new Error('the browser did not open a DevTools port');
   }
-  return { exe, proc, profile, wsUrl, exited: () => exited };
+  return browser;
 }
 
-async function closeBrowser(browser, cdp) {
+/**
+ * End the browser with all its helper processes. On Windows proc.kill() ends only the
+ * browser process, and its helpers (GPU, renderers, crashpad) then live on for minutes and
+ * keep the profile folder locked.
+ */
+function killBrowserTree(browser) {
+  if (browser.exited()) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(browser.proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  } else {
+    try { browser.proc.kill('SIGKILL'); } catch { /* already gone */ }
+  }
+}
+
+/**
+ * Close the browser and delete its profile. opts.quick (an interrupt): kill at once instead
+ * of asking the browser to close and waiting for it.
+ */
+async function closeBrowser(browser, cdp, { quick = false } = {}) {
   if (!browser) return;
-  if (cdp) {
+  const connected = !!(cdp && cdp.ws && cdp.ws.readyState === 1);
+  if (connected && !quick) {
     try { await cdp.send('Browser.close', {}, null, 3000); } catch { /* already closing */ }
-    cdp.close();
   }
+  if (cdp) cdp.close();
   // Headless Chrome can need several seconds to exit after Browser.close; killing it early
-  // orphans its helper processes, which keep the profile folder locked.
-  for (let i = 0; i < 200 && !browser.exited(); i++) await sleep(100);
+  // orphans its helper processes, which keep the profile folder locked. Without a DevTools
+  // connection there is nothing to wait for.
+  if (connected && !quick) for (let i = 0; i < 200 && !browser.exited(); i++) await sleep(100);
   if (!browser.exited()) {
-    browser.proc.kill();
-    await sleep(1000);
+    killBrowserTree(browser);
+    for (let i = 0; i < 50 && !browser.exited(); i++) await sleep(100);
   }
-  for (let i = 0; i < 40; i++) {
+  // Windows keeps files locked for a while after the processes exit, longer on a busy machine.
+  const t0 = Date.now();
+  for (;;) {
     try {
       fs.rmSync(browser.profile, { recursive: true, force: true });
       return;
     } catch {
-      await sleep(250); // Windows keeps files locked for a moment after the process exits
+      if (Date.now() - t0 > 60000) break;
+      await sleep(250);
     }
   }
-  console.warn(`e2e: could not remove the temporary browser profile ${browser.profile}`);
+  console.warn(`e2e: could not remove the temporary browser profile ${browser.profile} (the next run deletes it once it is an hour old)`);
 }
 
 /** Chrome DevTools Protocol over one browser-level WebSocket, with flattened sessions. */
@@ -365,6 +424,32 @@ class Page {
     return c;
   }
 
+  /** Box of the first element matching selector, in viewport CSS pixels, WITHOUT scrolling. */
+  async rect(selector) {
+    const r = await this.eval(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height };
+    })()`);
+    if (!r) throw new Error(`nothing matches ${selector}`);
+    return r;
+  }
+
+  /** id (or tag) of the element at a viewport point: what a tap there would hit. */
+  hitAt(p) {
+    return this.eval(`(() => { const e = document.elementFromPoint(${p.x}, ${p.y}); return e ? e.id || e.tagName.toLowerCase() : null; })()`);
+  }
+
+  /** Focus the move-entry field, type text and press Enter; returns the field's state after. */
+  async typeMove(text) {
+    await this.eval(`(() => { const i = document.getElementById('move-input'); i.value = ''; i.focus(); return true; })()`);
+    await this.send('Input.insertText', { text });
+    await this.key('Enter');
+    await sleep(80);
+    return this.eval(`({ value: document.getElementById('move-input').value, msg: document.getElementById('move-msg').textContent, focused: document.activeElement ? document.activeElement.id : '' })`);
+  }
+
   async mouseMove(x, y) {
     await this.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y });
   }
@@ -411,6 +496,19 @@ class Page {
       const x = a.x + ((b.x - a.x) * i) / steps;
       const y = a.y + ((b.y - a.y) * i) / steps;
       await this.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y, id: 1 }] });
+      await sleep(16);
+    }
+    await this.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  }
+
+  /** Two fingers: the first goes down at a, the second joins at b, they move by da / db, both lift. */
+  async twoFingers(a, b, da, db, steps = 8) {
+    const at = (p, d, k, id) => ({ x: p.x + d.x * k, y: p.y + d.y * k, id });
+    await this.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at(a, da, 0, 1)] });
+    await sleep(30);
+    await this.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [at(a, da, 0, 1), at(b, db, 0, 2)] });
+    for (let i = 1; i <= steps; i++) {
+      await this.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [at(a, da, i / steps, 1), at(b, db, i / steps, 2)] });
       await sleep(16);
     }
     await this.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
@@ -949,6 +1047,24 @@ async function testFoolsMate(page, suite) {
   check('playMove is refused once the game is over', (await page.hook('playMove', 'g10f10')) === false);
   await page.mouseMove(5, 5);
   await page.shot(`${suite}-desktop-checkmate-review`);
+
+  // Exporting while reviewing: the record is still the whole game with its result; only the
+  // FEN field shows the displayed position.
+  const noDate = (t) => String(t).replace(/^\[Date .*\]$/m, '');
+  const full = await page.hook('exportText');
+  await page.hook('jumpTo', 3);
+  const reviewed = await page.hook('exportText');
+  check('export while reviewing ply 3 of 7: the whole game, [Result "1-0"], "4. Qxf9# 1-0"',
+    noDate(reviewed) === noDate(full) && /\[Result "1-0"\]/.test(reviewed) && /4\. Qxf9# 1-0/.test(reviewed), reviewed.trim().split('\n').slice(-2).join(' / '));
+  await page.clickSelector('#btn-position');
+  await sleep(300);
+  const shown = await page.eval(`({ fen: document.getElementById('fen-current').value, text: document.getElementById('export-text').value })`);
+  const now = await page.state();
+  check('the FEN & export dialog: FEN of the displayed position, record of the whole game', now.ply === 3 && shown.fen === now.fen && noDate(shown.text) === noDate(full),
+    `ply ${now.ply}; ${shown.fen}`);
+  await page.key('Escape');
+  await sleep(250);
+  await page.hook('jumpTo', 7);
 }
 
 async function testComputer(page, suite) {
@@ -1002,6 +1118,30 @@ async function testComputer(page, suite) {
   await page.mouseMove(5, 5);
   await page.shot(`${suite}-desktop-mccooey-vs-computer`);
 
+  // ← at ply 0 while the computer thinks about its first move: nothing to step back to, so
+  // the search must go on (it used to be cancelled and never restarted).
+  st = await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'black', level: 4 });
+  const thinkingAtStart = st.thinking;
+  await page.key('ArrowLeft');
+  st = await waitState(page, (s) => s.ply === 1 && !s.thinking, 8000);
+  check('← at ply 0 while the computer thinks about its first move: the computer still moves', thinkingAtStart === true && !!st,
+    st ? st.history.join(' ') : `thinking at start ${thinkingAtStart}; no move in 8 s`);
+
+  // The mate readout counts from the board shown: after Qd7+ White mates next move (#1).
+  await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'black', level: 4 });
+  const mateErr = await page.hook('loadFen', '1/3/k4/7/9/11/5Q5/7K3/6R4/11/11 w - 0 1', 0);
+  st = await waitState(page, (s) => s.ply === 1 && !s.thinking, 8000);
+  const mateText = await page.eval(`document.getElementById('eval-score').textContent`);
+  check(`mate in 2 found (${st && st.lastSearch ? st.lastSearch.score : '?'}); after the computer's ${st ? st.history[0] : '?'} the readout says #1`,
+    mateErr === null && st && st.lastSearch && st.lastSearch.score >= 29990 && mateText === '#1', `${mateErr}; ${mateText}; ${JSON.stringify(st && st.lastSearch)}`);
+  if (st && st.lastSearch && st.lastSearch.pv.length > 1) {
+    await page.hook('playMove', st.lastSearch.pv[1]);
+    st = await waitState(page, (s) => s.gameOver, 8000);
+    const endText = await page.eval(`document.getElementById('eval-score').textContent`);
+    check('after the mate the readout shows the result (1–0)', st && st.resultText === 'Checkmate — White wins' && endText === '1–0', `${st && st.resultText}; ${endText}`);
+    await closeOverDialog(page);
+  }
+
   // Level 7 (5 s budget, no depth cap): the page must keep responding while the worker searches.
   st = await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'white', level: 7 });
   await page.eval(PROBE_START_JS);
@@ -1034,6 +1174,12 @@ async function testComputer(page, suite) {
   await page.hook('playMove', 'e4e5');
   await sleep(250);
   check('level 8 is thinking', (await page.state()).thinking === true);
+  const workersThinking = page.workers.length;
+  for (let i = 0; i < 3; i++) await page.key('ArrowRight');
+  await sleep(300);
+  st = await page.state();
+  check('→ with nothing to redo leaves the search alone (no restart, no new worker)', st.thinking === true && st.ply === 1 && page.workers.length === workersThinking,
+    `thinking ${st.thinking}, ply ${st.ply}, workers ${workersThinking} -> ${page.workers.length}`);
   await page.clickCell('e7');
   st = await page.state();
   const hintsWhileThinking = await page.eval(`document.querySelectorAll('#board .hints circle').length`);
@@ -1061,6 +1207,8 @@ async function testComputer(page, suite) {
 
 async function testDemo(page, suite) {
   section(`${suite}: computer vs computer`);
+  const note = await page.eval(`document.querySelector('#form-new .field-note[data-when="cvc"]').textContent`);
+  check('the Demo option promises nothing the demo cannot do (no "take over")', !/take over/i.test(note), note);
   let st = await page.hook('newGame', { variant: 0, mode: 'cvc', level: 1 });
   check('the demo starts thinking at once', st.mode === 'cvc' && st.thinking === true, `${st.mode} ${st.thinking}`);
   st = await waitState(page, (s) => s.ply >= 3, 9000);
@@ -1148,6 +1296,66 @@ async function testMouse(page, suite) {
   await page.key('Escape');
   check('Escape clears a selection', sel === 'd7' && (await page.state()).selected === null, `${sel} -> ${(await page.state()).selected}`);
 
+  // Escape, or a key that opens a dialog, in the middle of a drag: the drop plays nothing.
+  st = await page.state();
+  const dm = legalMovesOf(st).find((m) => m.piece !== 1) || legalMovesOf(st)[0];
+  await page.drag(await page.cell(dm.fromName), await page.cell(dm.toName), { midway: () => page.key('Escape') });
+  await sleep(300);
+  let after = await page.state();
+  check(`Escape in the middle of a drag (${dm.uci}) puts the piece back`, after.ply === st.ply, after.history.join(' '));
+  await checkBoard(page, 'after Escape mid-drag the board matches the engine');
+  for (const [key, id] of [['n', 'dlg-new'], ['s', 'dlg-settings']]) {
+    await page.drag(await page.cell(dm.fromName), await page.cell(dm.toName), { midway: () => page.key(key) });
+    await sleep(300);
+    const open = await page.eval(`document.getElementById('${id}').open`);
+    const lifted = await page.eval(`document.querySelectorAll('#board .drag g.piece').length`);
+    after = await page.state();
+    check(`${key.toUpperCase()} in the middle of a drag opens its dialog, and the drop behind it plays nothing`, open && after.ply === st.ply && lifted === 0,
+      `open ${open}, ply ${st.ply} -> ${after.ply}, lifted ${lifted}`);
+    await page.key('Escape');
+    await sleep(250);
+    if (await page.eval(`document.getElementById('${id}').open`)) await page.eval(`document.getElementById('${id}').close()`);
+  }
+  await checkBoard(page, 'the board still matches the engine', 100);
+
+  // A mouse click on a dialog's backdrop closes it.
+  await page.clickSelector('#btn-settings');
+  await sleep(300);
+  await page.click(8, 450);
+  await sleep(250);
+  check('a mouse click on the backdrop closes the dialog', !(await page.eval(`document.getElementById('dlg-settings').open`)));
+
+  // With "Show legal moves" off, the hover gives nothing away either: every cell reacts alike.
+  const toggleLegal = async () => {
+    await page.clickSelector('#btn-settings');
+    await sleep(250);
+    await page.clickSelector('#form-settings input[name="legal"] + .switch-ui');
+    await page.clickSelector('#form-settings button[type="submit"]');
+    await sleep(250);
+  };
+  await toggleLegal();
+  st = await page.state();
+  const mover = legalMovesOf(st).find((m) => m.piece === 2) || legalMovesOf(st)[0];
+  const moverTargets = legalTargets(st, mover.fromName);
+  const pos = parseFenBoard(st.fen);
+  let illegalCell = null;
+  for (let i = 0; i < 91 && !illegalCell; i++) if (!pos[i] && !moverTargets.includes(cellName(i))) illegalCell = cellName(i);
+  await page.clickCell(mover.fromName);
+  const hoverAt = async (name) => {
+    const c = await page.cell(name);
+    await page.mouseMove(c.x, c.y);
+    await sleep(40);
+    return page.eval(`({ hover: getComputedStyle(document.querySelector('#board .mark-hover')).display !== 'none', cursor: document.getElementById('board').style.cursor, hints: document.querySelectorAll('#board .hints circle').length })`);
+  };
+  const onLegal = await hoverAt(mover.toName);
+  const onIllegal = await hoverAt(illegalCell);
+  check(`legal moves hidden: hovering legal ${mover.toName} and illegal ${illegalCell} looks the same (no dots)`,
+    st.settings.legal === false && onLegal.hover && onIllegal.hover && onLegal.cursor === onIllegal.cursor && onLegal.hints === 0,
+    JSON.stringify({ legal: st.settings.legal, onLegal, onIllegal }));
+  await page.key('Escape');
+  await toggleLegal();
+  check('"Show legal moves" switched on again', (await page.state()).settings.legal === true);
+
   // prefers-reduced-motion: moves are drawn at once, without sliding.
   await page.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }, { name: 'prefers-reduced-motion', value: 'reduce' }] });
   await page.clickCell('d7');
@@ -1227,6 +1435,67 @@ async function testPhone(page, suite, full) {
   st = await page.state();
   check('touch: dragging e7 to e5 plays e5', st.history.join(' ') === 'f6 e5', st.history.join(' '));
   await checkBoard(page, 'touch: the board matches the engine');
+
+  // Tapping a dialog's backdrop closes the dialog and nothing else: the tap must not also
+  // reach the control underneath (Undo, "?").
+  await page.viewport(390, 844, { mobile: true, scale: 2 });
+  await page.hook('newGame', { variant: 0, mode: 'hvh' });
+  for (const mv of ['e4e5', 'd7d5', 'e5d5']) await page.hook('playMove', mv);
+  await sleep(300);
+  await page.eval(`(() => { document.getElementById('btn-undo').scrollIntoView({ block: 'end' }); return true; })()`);
+  await sleep(150);
+  await page.tap(await page.rect('#btn-position'));
+  await sleep(400);
+  const undoBox = await page.rect('#btn-undo');
+  const underUndo = await page.hitAt(undoBox);
+  await page.tap(undoBox);
+  await sleep(400);
+  st = await page.state();
+  let openIds = await page.eval(`[...document.querySelectorAll('dialog')].filter((d) => d.open).map((d) => d.id)`);
+  check('touch: a tap on the backdrop over Undo closes the dialog and undoes nothing', underUndo === 'dlg-position' && openIds.length === 0 && st.ply === 3 && st.redo === 0,
+    `hit ${underUndo}, open [${openIds}], ply ${st.ply}, redo ${st.redo}`);
+  await page.eval('window.scrollTo(0, 0)');
+  await sleep(150);
+  await page.tap(await page.rect('#btn-settings'));
+  await sleep(400);
+  const helpBox = await page.rect('#btn-help');
+  const underHelp = await page.hitAt(helpBox);
+  await page.tap(helpBox);
+  await sleep(400);
+  openIds = await page.eval(`[...document.querySelectorAll('dialog')].filter((d) => d.open).map((d) => d.id)`);
+  check('touch: a tap on the backdrop over "?" closes Settings and opens nothing else', underHelp === 'dlg-settings' && openIds.length === 0, `hit ${underHelp}, open [${openIds}]`);
+
+  // A pinch on the board never plays a move, whichever finger lands on a piece. (The pinch may
+  // zoom the page, which a reload does not undo: reset the zoom so cell coordinates hold.)
+  const resetZoom = async () => {
+    await page.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 }).catch(() => {});
+    await page.eval('window.scrollTo(0, 0)');
+    await sleep(200);
+  };
+  const pinchCase = async (label, first, second, moveFirst, moveSecond) => {
+    await page.hook('newGame', { variant: 0, mode: 'hvh', autoFlip: false });
+    await resetZoom();
+    const c = {};
+    for (const n of [first, second, moveFirst, moveSecond].filter(Boolean)) c[n] = await page.cell(n);
+    // Control: one finger on the same piece does select it, so "nothing happened" means something.
+    const piece = moveFirst ? first : second;
+    await page.tap(c[piece]);
+    const control = (await page.state()).selected;
+    await page.key('Escape');
+    const delta = (from, to) => (to ? { x: c[to].x - c[from].x, y: c[to].y - c[from].y } : { x: 0, y: 0 });
+    const da = delta(first, moveFirst);
+    const db = moveSecond ? delta(second, moveSecond) : { x: -da.x, y: -da.y };
+    await page.twoFingers(c[first], c[second], da, db);
+    await sleep(350);
+    const s = await page.state();
+    check(`touch: ${label} plays nothing`, control === piece && s.ply === 0 && s.selected === null, `control tap selected ${control}; ${s.history.join(' ')}; selected ${s.selected}`);
+  };
+  await pinchCase('a pinch whose first finger drags the e4 pawn to e6', 'e4', 'e3', 'e6', null);
+  await pinchCase('a pinch whose second finger drags the g4 pawn to g6', 'e5', 'g4', null, 'g6');
+  await resetZoom();
+  await page.touchDrag(await page.cell('e4'), await page.cell('e6'));
+  st = await page.state();
+  check('touch: a one-finger drag still plays (e4 to e6)', st.history.join(' ') === 'e6', `history "${st.history.join(' ')}", selected ${st.selected}`);
   await page.viewport(1400, 900);
 }
 
@@ -1329,7 +1598,14 @@ async function testMoreStates(page, suite) {
   await page.clickSelector('#fen-load');
   const msg = await page.eval(`({ text: document.getElementById('fen-msg').textContent, kind: document.getElementById('fen-msg').dataset.kind, open: document.getElementById('dlg-position').open })`);
   check('an invalid FEN shows a validation message and keeps the dialog open', msg.open && msg.kind === 'error' && msg.text.length > 20, JSON.stringify(msg));
+  check("…which gives the engine's reason (an invalid character)", /invalid character 'o'/.test(msg.text), msg.text);
   if (shots) await page.shot(`${suite}-desktop-fen-error`);
+  await page.eval(`(() => { const t = document.getElementById('fen-input'); t.value = ''; t.dispatchEvent(new Event('input')); return true; })()`);
+  await page.clickSelector('#fen-input');
+  await page.send('Input.insertText', { text: 'b/qbk/n1b1n/r5r/ppppppppp/11/5P5/4P1P4/3P1B1P3/2P2B2P2/1PRNQBKNRP1 w - 0 0' });
+  await page.clickSelector('#fen-load');
+  const msg2 = await page.eval(`({ text: document.getElementById('fen-msg').textContent, open: document.getElementById('dlg-position').open })`);
+  check('a FEN whose only fault is its fullmove number says so (not a board checklist)', msg2.open && /fullmove/.test(msg2.text) && !/11 ranks/.test(msg2.text), msg2.text);
   const g = engine.newGame(1);
   for (const m of ['f4f5', 'e8e6']) g.makeMove(m);
   const fen = g.fen();
@@ -1346,6 +1622,77 @@ async function testMoreStates(page, suite) {
   if (shots) await page.shot(`${suite}-desktop-fen-loaded`);
   await checkBoard(page, 'the board shows the loaded position');
 
+  // The open dialog follows the computer's reply.
+  await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'white', level: 1 });
+  await page.hook('playMove', 'f5f6');
+  await page.clickSelector('#btn-position');
+  st = await waitState(page, (s) => s.ply === 2 && !s.thinking, 8000);
+  await sleep(100);
+  const followed = await page.eval(`({ open: document.getElementById('dlg-position').open, fen: document.getElementById('fen-current').value, text: document.getElementById('export-text').value })`);
+  check("the open FEN & export dialog follows the computer's reply", !!st && followed.open && followed.fen === st.fen && followed.text.includes(`1. f6 ${st.history[1]} *`),
+    `${followed.fen} / ${st && st.fen}`);
+
+  // Copy without the async Clipboard API (plain-http hosting, or an iframe without the
+  // clipboard-write permission): the fallback must really copy while the modal is open.
+  let copyProblem = null;
+  try {
+    await page.cdp.send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
+    await page.eval(`navigator.clipboard.writeText('SENTINEL')`);
+    await page.eval(`(() => { Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true }); return true; })()`);
+    for (const [button, field, toastWant] of [['#fen-copy', 'fen-current', 'FEN copied to the clipboard'], ['#export-copy', 'export-text', 'Game copied to the clipboard']]) {
+      await page.clickSelector(button);
+      await sleep(150);
+      const got = await page.eval(`(async () => ({ clip: (await navigator.clipboard.readText()).replace(/\\r\\n/g, '\\n'), want: document.getElementById('${field}').value, toast: document.getElementById('toast').textContent }))()`);
+      if (got.clip !== got.want || got.toast !== toastWant) {
+        copyProblem = `${copyProblem ? `${copyProblem}; ` : ''}${button}: clipboard ${JSON.stringify(got.clip.slice(0, 40))}, toast "${got.toast}"`;
+      }
+    }
+  } catch (e) {
+    copyProblem = e.message;
+  } finally {
+    await page.eval(`(() => { delete window.isSecureContext; return true; })()`).catch(() => {});
+  }
+  check('without the Clipboard API both Copy buttons still copy, inside the modal dialog', !copyProblem, copyProblem);
+  await page.key('Escape');
+  await sleep(250);
+
+  // A saved redo list is rebuilt through the engine: kept when it is legal, dropped when the
+  // saved moves do not replay.
+  await page.hook('newGame', { variant: 0, mode: 'hvh' });
+  await page.hook('playMove', 'f5f6');
+  await page.hook('playMove', 'e7e6');
+  await page.hook('jumpTo', 1);
+  await page.reload();
+  await waitReady(page);
+  st = await page.state();
+  let listText = await page.eval(`document.getElementById('move-list').textContent`);
+  check('a reload while reviewing restores the moves ahead (redo) with their SAN', st.ply === 1 && st.redo === 1 && /e6/.test(listText), `ply ${st.ply}, redo ${st.redo}, list ${listText}`);
+  const sg = engine.newGame(0);
+  const f6code = sg.parseMove('f5f6').code;
+  const startFen = sg.startFen();
+  sg.destroy();
+  const corrupt = { variant: 0, startFen, moves: [f6code, 12345, 777], redo: [99999, 88888], redoSan: ['Qx9', 'Kz1'], mode: 'hvh', side: 'white', humanColor: 0, level: 3, autoFlip: false, flipped: false, paused: false };
+  await page.eval(`(() => { localStorage.setItem('hexchess.game.v1', ${JSON.stringify(JSON.stringify(corrupt))}); return true; })()`);
+  await page.reload();
+  await waitReady(page);
+  st = await page.state();
+  listText = await page.eval(`document.getElementById('move-list').textContent`);
+  check('saved moves that stop replaying: only the legal part is restored, without the stale redo list', st.ply === 1 && st.redo === 0 && !/Kz1|Qx9|\?/.test(listText),
+    `ply ${st.ply}, redo ${st.redo}, list ${listText}`);
+
+  // A tampered Appearance value in storage must not break the Settings dialog.
+  await page.eval(`(() => { localStorage.setItem('hexchess.settings.v1', JSON.stringify({ ui: 'x"]', theme: 'walnut', coords: 'yes' })); return true; })()`);
+  await page.reload();
+  await waitReady(page);
+  await page.key('s');
+  await sleep(300);
+  const sOpen = await page.eval(`({ open: document.getElementById('dlg-settings').open, ui: (document.querySelector('#form-settings input[name="ui"]:checked') || {}).value || null })`);
+  st = await page.state();
+  check('a tampered Appearance value falls back to System, and Settings still opens', sOpen.open && sOpen.ui === 'auto' && st.settings.ui === 'auto' && st.settings.coords === true,
+    `${JSON.stringify(sOpen)} ${JSON.stringify(st.settings)}`);
+  await page.key('Escape');
+  await sleep(250);
+
   // Reload while the computer is to move: the restored game goes on.
   await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'white', level: 7 });
   await page.hook('playMove', 'f5f6');
@@ -1355,6 +1702,131 @@ async function testMoreStates(page, suite) {
   check('after a reload mid-search the restored game has the computer thinking again', ready === 'ok' && st.ply === 1 && st.thinking === true && st.mode === 'hvc', `${ready}; ply ${st.ply}, thinking ${st.thinking}`);
   st = await waitState(page, (s) => s.ply === 2 && !s.thinking, 12000);
   check('…and its reply arrives, legal', !!st && !replayProblem(st), st ? replayProblem(st) : 'no reply in 12 s');
+}
+
+const CAPTURES_JS = `[...document.querySelectorAll('.players-card .player')].map((p) => ({
+  side: p.dataset.side,
+  hrefs: [...p.querySelectorAll('.player-captures use')].map((u) => u.getAttribute('href')),
+}))`;
+
+/** Every row shows its captures in the victims' colour: White's row black pieces, and vice versa. */
+function capturesProblem(rows) {
+  const bad = rows.filter((r) => !r.hrefs.length || !r.hrefs.every((h) => h.startsWith(r.side === 'w' ? '#hc-piece-b' : '#hc-piece-w')));
+  return bad.length ? JSON.stringify(rows) : null;
+}
+
+async function testDetails(page, suite) {
+  section(`${suite}: captures, move-list text, typed moves`);
+  await page.viewport(1400, 900);
+
+  // Both sides have taken a pawn; after a flip (or the hot-seat auto-flip) each row must
+  // still show the other side's colour.
+  await page.hook('newGame', { variant: 0, mode: 'hvh' });
+  for (const mv of ['d3d5', 'e7e6', 'd5e6', 'f7e6']) await page.hook('playMove', mv);
+  let rows = await page.eval(CAPTURES_JS);
+  check('captured pieces: each row shows the victims\' colour', !capturesProblem(rows), capturesProblem(rows));
+  await page.hook('flip');
+  rows = await page.eval(CAPTURES_JS);
+  check('…also after Flip, when both sides have captured the same pieces', !capturesProblem(rows), capturesProblem(rows));
+  await page.hook('flip');
+  await page.hook('newGame', { variant: 0, mode: 'hvh', autoFlip: true });
+  for (const mv of ['d3d5', 'e7e6', 'd5e6', 'f7e6', 'c2c3']) await page.hook('playMove', mv);
+  rows = await page.eval(CAPTURES_JS);
+  const flippedNow = (await page.state()).flipped;
+  check('…and in a two-player game that turns the board after every move', flippedNow === true && !capturesProblem(rows), capturesProblem(rows) || `flipped ${flippedNow}`);
+
+  // The empty move list's text follows the game, also between two fresh games.
+  const emptyText = () => page.eval(`(document.querySelector('#move-list .moves-empty') || {}).textContent || ''`);
+  await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'black', level: 8 });
+  await sleep(150);
+  const t1 = await emptyText();
+  await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'white', level: 3 });
+  const t2 = await emptyText();
+  await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'black', level: 8 });
+  await sleep(150);
+  await page.hook('newGame', { variant: 0, mode: 'hvh' });
+  const t3 = await emptyText();
+  const overErr = await page.hook('loadFen', 'b/1bk/n1Q1n/r5r/1pp1ppppp/1pq1p6/5P5/4P1P4/3P3P3/1PP2B2P2/1BRN1BKNRP1 b - 0 4', 0);
+  const t4 = await emptyText();
+  check('empty move list: "The computer moves first." / "White begins." after switching games',
+    t1 === 'The computer moves first.' && t2 === 'No moves yet — White begins.' && t3 === 'No moves yet — White begins.', [t1, t2, t3].join(' | '));
+  check('a position loaded already checkmated says the game is over, not "Black to play"', overErr === null && t4 === 'No moves — the game is already over.', `${overErr} ${t4}`);
+
+  // Typed moves: the keyboard (and screen-reader) way to play.
+  await page.hook('newGame', { variant: 0, mode: 'hvh' });
+  let r = await page.typeMove('f6');
+  let st = await page.state();
+  check('typing "f6" + Enter in the move field plays f6, clears the field and keeps the focus', st.history.join(' ') === 'f6' && r.value === '' && r.msg === '' && r.focused === 'move-input',
+    `${st.history.join(' ')} ${JSON.stringify(r)}`);
+  r = await page.typeMove('e7e5');
+  st = await page.state();
+  check('coordinates work too: "e7e5" plays e5', st.history.join(' ') === 'f6 e5', st.history.join(' '));
+  r = await page.typeMove('Zz9');
+  st = await page.state();
+  check('an unknown move is refused with a message and the text is kept', st.ply === 2 && /not a legal move/.test(r.msg) && r.value === 'Zz9', JSON.stringify(r));
+  await page.hook('loadFen', '1/1P1/5/7/9/k10/11/11/11/11/5K5 w - 0 1', 0);
+  r = await page.typeMove('f11');
+  st = await page.state();
+  check('a promotion without its piece asks for one (=Q, =R, =B or =N)', st.ply === 0 && /=Q/.test(r.msg), JSON.stringify(r));
+  r = await page.typeMove('f10-f11=N');
+  st = await page.state();
+  check('"f10-f11=N" promotes to a knight', st.ply === 1 && /^f11=N/.test(st.history[0]), st.history.join(' '));
+  await page.hook('newGame', { variant: 0, mode: 'hvc', humanColor: 'white', level: 8 });
+  r = await page.typeMove('f6');
+  const announced = await page.eval(`document.getElementById('move-announce').textContent`);
+  r = await page.typeMove('e6');
+  st = await page.state();
+  check('while the computer thinks a typed move is refused with a reason', st.ply === 1 && st.thinking === true && /thinking/.test(r.msg), `${st.ply} ${st.thinking} ${JSON.stringify(r)}`);
+  check('screen readers hear the move just played ("You played f6.")', announced === 'You played f6.', announced);
+  await page.hook('undo');
+  if (suite === 'served') {
+    await page.eval(`document.getElementById('move-input').blur()`);
+    await page.shot(`${suite}-desktop-move-entry`);
+  }
+  // The refused text is kept on purpose; clear it so later screenshots show the empty field.
+  await page.eval(`(() => { const i = document.getElementById('move-input'); i.value = ''; i.blur(); })()`);
+  await page.hook('newGame', { variant: 0, mode: 'hvh', autoFlip: false });
+}
+
+async function testLandscape(page, suite) {
+  section(`${suite}: landscape phones and short windows`);
+  for (const [w, h, mobile] of [[740, 360, true], [844, 390, true], [667, 375, true], [640, 360, false], [800, 600, false]]) {
+    await page.viewport(w, h, { mobile, scale: mobile ? 2 : 1 });
+    await page.hook('newGame', { variant: 0, mode: 'hvh' });
+    await page.eval('window.scrollTo(0, 0)');
+    await sleep(250);
+    const box = await page.rect('#board');
+    const vp = await page.eval(`({ w: window.innerWidth, h: window.innerHeight })`);
+    check(`${w}×${h}${mobile ? ' (phone)' : ''}: the whole board is on screen without scrolling (${Math.round(box.w)}×${Math.round(box.h)})`,
+      box.top >= -0.5 && box.left >= -0.5 && box.bottom <= vp.h + 0.5 && box.right <= vp.w + 0.5, JSON.stringify({ box, vp }));
+    await checkOverflow(page, `${w}×${h}`);
+    await checkButtons(page, `${w}×${h}`);
+    if (suite === 'served') await page.shot(`${suite}-landscape-${w}x${h}`);
+  }
+
+  // Touch play on a phone held sideways: a tap move, and a drag across the whole board.
+  await page.viewport(844, 390, { mobile: true, scale: 2 });
+  await page.hook('newGame', { variant: 0, mode: 'hvh' });
+  await page.eval('window.scrollTo(0, 0)');
+  await sleep(250);
+  await page.tap(await page.rect('#board .cells [data-cell="f5"]'));
+  await page.tap(await page.rect('#board .cells [data-cell="f6"]'));
+  let st = await page.state();
+  check('844×390 touch: tapping f5 then f6 plays f6', st.history.join(' ') === 'f6', st.history.join(' '));
+  const err = await page.hook('loadFen', '1/3/5/7/9/10k/11/11/11/11/K4R5 w - 0 1', 0);
+  await page.eval('window.scrollTo(0, 0)');
+  await sleep(250);
+  await page.touchDrag(await page.rect('#board .cells [data-cell="f1"]'), await page.rect('#board .cells [data-cell="f10"]'), 16);
+  st = await page.state();
+  check('844×390 touch: dragging the rook from f1 to f10 plays Rf10', err === null && st.history.join(' ') === 'Rf10', `${err} ${st.history.join(' ')}`);
+  await page.eval('window.scrollTo(0, document.documentElement.scrollHeight)');
+  await sleep(250);
+  const box = await page.rect('#board');
+  const vp = await page.eval(`({ w: window.innerWidth, h: window.innerHeight, y: window.scrollY })`);
+  check('844×390: scrolled to the end of the panel, the board stays fully in view', box.top >= -0.5 && box.bottom <= vp.h + 0.5, JSON.stringify({ top: box.top, bottom: box.bottom, vp }));
+  if (suite === 'served') await page.shot(`${suite}-landscape-844x390-scrolled`);
+  await page.eval('window.scrollTo(0, 0)');
+  await page.viewport(1400, 900);
 }
 
 async function testLongGame(page, suite) {
@@ -1385,9 +1857,14 @@ async function testLongGame(page, suite) {
   check('the move list scrolls and keeps the current move in view', list.scrolls && list.visible, JSON.stringify(list));
   await page.mouseMove(5, 5);
   if (suite === 'served') await page.shot(`${suite}-desktop-long-game`);
-  for (const [w, h] of [[1280, 720], [1024, 768], [920, 1000], [768, 1024]]) {
+  for (const [w, h] of [[1400, 900], [1280, 720], [1024, 768], [920, 1000], [768, 1024]]) {
     await page.viewport(w, h);
     await sleep(250);
+    if (w > 900) {
+      // The desktop layout fits the window; only the move list scrolls, never the page.
+      const v = await page.eval(`({ scrollHeight: document.documentElement.scrollHeight, innerHeight })`);
+      check(`${w}×${h}: the page does not scroll vertically (scrollHeight ${v.scrollHeight} <= ${v.innerHeight})`, v.scrollHeight <= v.innerHeight, JSON.stringify(v));
+    }
     await checkOverflow(page, `${w}×${h}`);
     await checkButtons(page, `${w}×${h}`);
     await checkLabels(page, `${w}×${h}: coordinate labels clear`);
@@ -1517,8 +1994,10 @@ async function runSuite(page, suite, url) {
   await guarded('demo', () => testDemo(page, suite));
   await guarded('mouse', () => testMouse(page, suite));
   await guarded('more states', () => testMoreStates(page, suite));
+  await guarded('details', () => testDetails(page, suite));
   await guarded('long game', () => testLongGame(page, suite));
   await guarded('phone', () => testPhone(page, suite, full));
+  await guarded('landscape', () => testLandscape(page, suite));
   if (full) await guarded('themes', () => testThemes(page, suite));
   section(`${suite}: console`);
   const app = await page.eval(`({ state: document.getElementById('app').dataset.state, fatal: !document.getElementById('fatal').hidden })`);
@@ -1535,7 +2014,9 @@ async function runSuite(page, suite, url) {
 function distStaleness(distFile) {
   if (!fs.existsSync(distFile)) return 'dist/hexchess.html does not exist (run npm run build)';
   const built = fs.statSync(distFile).mtimeMs;
+  // The bundler itself counts too (tools/build*.mjs): a fix there needs a rebuild as well.
   const sources = [path.join(ROOT, 'web', 'index.html'), path.join(ROOT, 'web', 'style.css'), path.join(ROOT, 'web', 'hexchess.wasm'),
+    ...fs.readdirSync(path.join(ROOT, 'tools')).filter((f) => /^build.*\.mjs$/.test(f)).map((f) => path.join(ROOT, 'tools', f)),
     ...fs.readdirSync(path.join(ROOT, 'web', 'js')).map((f) => path.join(ROOT, 'web', 'js', f))];
   const newer = sources.filter((f) => fs.statSync(f).mtimeMs > built + 1000).map((f) => path.relative(ROOT, f));
   return newer.length ? `older than ${newer.join(', ')} (run npm run build)` : null;
@@ -1543,8 +2024,31 @@ function distStaleness(distFile) {
 
 // ------------------------------------------------------------------------------- main
 
+// What an interrupt must clean up.
+const live = { browser: null, cdp: null, server: null };
+
+/** Ctrl+C, a closed console or a CI timeout: stop the browser and the server, then exit. */
+function handleSignals() {
+  let stopping = false;
+  const stop = async (sig) => {
+    if (stopping) return;
+    stopping = true;
+    console.error(`\ne2e: interrupted (${sig}), closing the browser…`);
+    try { await closeBrowser(live.browser, live.cdp, { quick: true }); } catch { /* best effort */ }
+    try { if (live.server) live.server.proc.kill(); } catch { /* best effort */ }
+    process.exit(130);
+  };
+  // once: a second signal gets the default behaviour and ends the process at once.
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) process.once(sig, () => stop(sig));
+}
+
 async function main() {
   const t0 = Date.now();
+  if (typeof WebSocket !== 'function') {
+    console.error(`e2e: needs a global WebSocket (Node 22 or newer); Node ${process.version} has none`);
+    return false;
+  }
+  handleSignals();
   if (!flag('no-shots')) {
     if (option('shots')) {
       shotDir = path.resolve(option('shots'));
@@ -1560,15 +2064,15 @@ async function main() {
   let browser = null;
   let cdp = null;
   try {
-    browser = await launchBrowser();
+    browser = live.browser = await launchBrowser();
     console.log(`browser: ${browser.exe}`);
-    cdp = new Cdp(browser.wsUrl);
+    cdp = live.cdp = new Cdp(browser.wsUrl);
     await cdp.connect();
     const page = await Page.attach(cdp);
     if (ONLY !== 'single') {
       let url = option('url');
       if (!url) {
-        server = await startServer();
+        server = live.server = await startServer();
         url = server.url;
       }
       await runSuite(page, 'served', url);

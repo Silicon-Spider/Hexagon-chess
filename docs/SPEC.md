@@ -32,10 +32,18 @@ Hexagon chess/
     js/ai-worker.js       classic (non-module) self-contained Web Worker
     hexchess.wasm         build output copied here by tools/build.mjs
   tools/
-    build.mjs             cargo build → copy wasm → bundle dist/hexchess.html
-    serve.mjs             zero-dependency static dev server (correct application/wasm MIME)
-    test.mjs              runs `cargo test --release` then the Node wasm tests
+    build.mjs             CLI: cargo build → copy wasm → bundle dist/hexchess.html (--wasm-only)
+    build-lib.mjs         the build logic (cargo artifact path from cargo's JSON messages, the
+                          single-file bundler and its checks); side-effect free, imported by tests
+    serve.mjs             zero-dependency static dev server (correct application/wasm MIME;
+                          --port 0 picks a free port and prints it)
+    test.mjs              npm test: cargo test --release → wasm build → wasm-tests.mjs →
+                          reference self-tests → difftest.mjs --quick → tooling-tests.mjs
     wasm-tests.mjs        Node tests that load web/hexchess.wasm through web/js/engine.js
+    difftest.mjs          engine vs tools/reference/hexref.mjs differential test (--quick/--full)
+    tooling-tests.mjs     tests of serve.mjs and build-lib.mjs
+    e2e.mjs               npm run e2e: the real app in headless Chrome over CDP (Node 22+)
+    reference/            independent JS rules implementation (test oracle) + its self-tests
   dist/hexchess.html      single-file build (inline CSS/JS/worker + base64 wasm); works from file://
 ```
 
@@ -263,6 +271,8 @@ hexchess.club / `scottbedard/hexchess`, so positions can be exchanged with it.
   is pseudo-legally available, so FEN output and repetition semantics don't interfere.
 * `<halfmove>`: plies since last capture or pawn move. `<fullmove>`: starts at 1, increments
   after Black moves. The last three fields are optional on input (default `- 0 1`).
+  Both counters are at most 9 digits (≤ 999,999,999) on input, and the writer caps them at
+  999,999,999, so the engine can always read back its own FEN.
 * Start positions: §2.2 (Gliński) and §2.3 (McCooey).
 
 ### 5.2 SAN (move list display)
@@ -316,7 +326,10 @@ hc_variant(g: G) -> u32
 hc_load_fen(g: G, ptr: *const u8, len: u32) -> i32
         // 1 ok (history cleared, this becomes the start position) / 0 error (game unchanged).
         // Reject: bad syntax, wrong cell counts, not exactly one king per side,
-        // pawns on own promotion cells, side NOT to move in check.
+        // pawns on own promotion cells, side NOT to move in check. There is no material
+        // limit: the move buffer (2112) exceeds the proven maximum of legal moves (2053).
+hc_last_error() -> u32                     // reason for the last failed hc_load_fen (string;
+                                           // length 0 after a success). engine.js: lastError()
 hc_fen(g: G) -> u32                        // current position FEN (string)
 hc_start_fen(g: G) -> u32                  // FEN of the game's start position (string)
 
@@ -340,14 +353,21 @@ hc_history_len(g: G) -> u32                // moves made since the start positio
 hc_history_move(g: G, i: u32) -> u32       // i-th move code (0 if out of range)
 hc_history_san(g: G, i: u32) -> u32        // SAN of i-th move as it was played (string)
 
-hc_perft(g: G, depth: u32) -> u64          // JS receives a BigInt
-hc_eval(g: G) -> i32                       // static eval, centipawns, from WHITE's point of view
+hc_perft(g: G, depth: u32) -> u64          // JS receives a BigInt; depth > 32 → 0 (engine.js
+                                           // perft() throws a RangeError unless 0 ≤ depth ≤ 32)
+hc_eval(g: G) -> i32                       // static eval, centipawns, from WHITE's point of view,
+                                           // clamped to ±20000 so it never reaches the mate range
 hc_search(g: G, max_depth: u32, time_ms: u32, noise_cp: u32, seed: u32) -> u32
         // best legal move (0 iff no legal moves or game over). Must leave g exactly as it was.
         // max_depth 0 = unlimited (time-bounded); time_ms 0 = unlimited (depth-bounded).
         // Never return 0 when legal moves exist, even if time runs out during depth 1.
-        // noise_cp > 0 → deliberately weaker play: root moves are scored with a full window
-        // and a deterministic pseudo-random offset in [-noise_cp, +noise_cp] (seeded by seed).
+        // noise_cp > 0 → deliberately weaker play: a deterministic pseudo-random offset in
+        // [-noise_cp, +noise_cp] (seeded by seed and the move) is added to NON-MATE root
+        // scores only. Mate scores compare exactly (a mate win ranks above every other score,
+        // a mate loss below), so the fastest mate / longest defence is still chosen; the
+        // offset only breaks ties between equally fast mates. After the first root move the
+        // others may be tested with a null window first (same choice as full windows). The
+        // reported score is the un-noised one.
 hc_search_info_ptr() -> *const i32
         // [0] depth completed, [1] score cp (side-to-move POV; mate scores = ±(30000 − plies)),
         // [2] nodes low 32 bits, [3] nodes high 32 bits, [4] elapsed ms, [5] pv length (≤ 32),
@@ -363,7 +383,17 @@ hc_search_info_ptr() -> *const i32
 * Imports only in the form `import { a, b } from './file.js';` at the top of the file
   (relative, same directory, named imports only, one statement per line, no aliases).
 * Exports only as `export function f…`, `export class C…`, `export const X …`
-  (no default exports, no `export { … }` lists, no re-exports).
+  (no default exports, no `export { … }` lists, no re-exports). Also allowed:
+  `export function*` and `export async function`. One name per `export const` (no
+  destructuring, no comma-separated declarators); `export let/var` are refused. The
+  bundler's lexer ignores comments, strings and template literals.
+* Load-time check: the build compiles the bundle and runs every module body under Node with
+  inert stand-ins for browser globals and `document.readyState === 'loading'`; module
+  top-level code must not throw there, and main.js must reach its start-up line, or the
+  build fails naming the file and line.
+* Inline-script escaping: `</script` and `<!--` in modules and ai-worker.js are escaped
+  automatically (as `\x3C`); inside a tagged template literal (e.g. String.raw) they are
+  refused, because the tag would see the escape — build such strings from parts.
 * Top-level names need not be globally unique (the bundler wraps each module in its own
   function scope).
 * No top-level `await`, no `import.meta`, no dynamic `import()` (the bundle is a classic
@@ -414,7 +444,8 @@ Light and dark themes via `prefers-color-scheme` using CSS custom properties def
   `<symbol>`s and placed with `<use>`; white pieces light fill + dark outline, black pieces
   dark fill + light outline; clearly distinct silhouettes for K Q R B N P.
 * Highlights: selected cell, legal destinations (dot for quiet moves, ring for captures),
-  last move (from + to), king in check (red glow), hover feedback on legal targets.
+  last move (from + to), king in check (red glow), hover feedback on legal targets (only
+  while "Show legal moves" is on; with it off every cell gets the same hover).
 * Animated piece movement (~180 ms ease; disabled when `prefers-reduced-motion`),
   including the captured pawn vanishing on en passant.
 
@@ -425,6 +456,12 @@ Light and dark themes via `prefers-color-scheme` using CSS custom properties def
 * Promotion: when a move has several promotion options, show an in-board picker
   (Q R B N, Q default/first) near the destination; Escape/click-away cancels the move.
 * Input is ignored while it is the computer's turn or the game is over.
+* Keyboard / screen-reader play: a text field under the move list accepts SAN or
+  coordinate moves (`Nhf8`, `e4e5`, `f10-f11=Q`); Enter plays, refusals are explained.
+  Played moves are announced in a polite live region; the board SVG has role=img.
+* Touch: pinch-zoom works over the board (`touch-action: pinch-zoom`); a second finger
+  cancels a drag and never plays a move. Dialogs close on a backdrop *click* (not press),
+  so a tap never also hits the control underneath.
 
 ### 9.3 Game modes and computer strength
 * Modes: "You vs Computer" (play White / Black / Random), "Two players" (hot-seat,
@@ -433,8 +470,8 @@ Light and dark themes via `prefers-color-scheme` using CSS custom properties def
 
 | level | maxDepth | timeMs | noise_cp |
 |------:|---------:|-------:|---------:|
-| 1 | 1 | 0    | 250 |
-| 2 | 2 | 0    | 120 |
+| 1 | 1 | 1000 | 250 |
+| 2 | 2 | 1000 | 120 |
 | 3 | 3 | 400  | 40  |
 | 4 | 4 | 700  | 0   |
 | 5 | 6 | 1200 | 0   |
@@ -443,11 +480,15 @@ Light and dark themes via `prefers-color-scheme` using CSS custom properties def
 | 8 | 0 | 9000 | 0   |
 
   (Levels 5 and 6 were originally time-only; the selective search reaches depth 12+ in
-  1 s, so they now cap the depth to give an even progression 1, 2, 3, 4, 6, 9, ~14, ~16.)
+  1 s, so they now cap the depth to give an even progression 1, 2, 3, 4, 6, 9, ~14, ~16.
+  On depth-capped levels the time limit is only a safety cap for freakish positions.)
 
 * While the computer thinks: show a "thinking…" indicator; keep the UI responsive.
   Apply the computer's move no sooner than ~350 ms after it was requested (feels natural).
-* Optional evaluation bar / score readout from the last search info (White's POV).
+* Optional evaluation bar / score readout from the last search info (White's POV). Mate
+  distance is counted from the displayed position (plies played since the searched position
+  are subtracted); once the game is over the result is shown instead.
+* The demo is pausable and can be stepped through; there is no take-over.
 
 ### 9.4 Panel
 * New game (variant select: all engine variants; mode; side; strength), Undo, Redo, Flip.
@@ -460,14 +501,19 @@ Light and dark themes via `prefers-color-scheme` using CSS custom properties def
   "Draw — fifty-move rule", "Draw — insufficient material".
 * Captured pieces for each side with material difference (+N).
 * Game over: modal/banner with the result and "New game" / "Review" buttons.
-* FEN: copy current FEN; load FEN (text field + validation message).
-  Export game as text (variant, start FEN, SAN move list) to clipboard.
+* FEN: copy the displayed position's FEN; load FEN (text field + the engine's reason from
+  `hc_last_error` when rejected). Export game as text (variant, start FEN, SAN move list)
+  to clipboard; the export covers the whole line including moves ahead of the displayed
+  position (the redo list), with the result of its final position. An open FEN dialog
+  updates when the computer moves.
 * Settings: board theme, show coordinates, show legal moves, animations, sound
   (tiny WebAudio-synthesised move/capture/check sounds; off by default is fine).
 * "How to play" modal explaining the variant's rules (board, every piece's movement,
   pawn rules, promotion, stalemate scoring).
-* Keyboard: ←/→ step through history (undo/redo), F flip, N new game, Esc closes dialogs
-  / cancels selection.
+* Keyboard: ←/→ step through history (undo/redo; they do nothing when there is nothing to
+  step to), Home/End, F flip, N new game, U undo, H/? help, S settings, Esc closes dialogs /
+  cancels selection / cancels a drag in progress (a key that opens a dialog mid-drag also
+  cancels the drag). Shortcuts are ignored while typing in a text field.
 
 ### 9.5 Robustness
 * Persist settings and the current game (variant, startFen, move list, mode, level) in
@@ -475,7 +521,11 @@ Light and dark themes via `prefers-color-scheme` using CSS custom properties def
   restore on load by replaying moves.
 * If the wasm fails to load, show a clear error panel explaining how to run it
   (`npm run serve`, or open `dist/hexchess.html`).
-* Never let a stale AI result be applied after undo/new game (request ids).
+* Never let a stale AI result be applied after undo/new game (request ids). AiClient
+  refuses an invalid variant instead of coercing it.
+* Layout: up to 900 px wide the whole board fits on screen (its width is capped by the
+  viewport height); short landscape windows (560–900 px wide, ≤ 600 px tall) show board
+  and panel side by side with a sticky board.
 
 ---------------------------------------------------------------------------------------
 
@@ -486,14 +536,23 @@ Light and dark themes via `prefers-color-scheme` using CSS custom properties def
   (TT move, MVV-LVA captures, promotions, 2 killers/ply, history heuristic), check
   extension, null-move pruning (not in check, side has non-pawn material, depth ≥ 3),
   late-move reductions for quiet late moves (re-search on fail-high).
-* Draw detection inside search: repetition against game history + search path (twofold
-  in-search counts as draw), fifty-move rule, insufficient material.
+* Draw detection inside search: a position that occurred earlier on the search path after
+  the root scores 0 (in-search twofold); repetitions involving only game-history positions
+  at or before the root score 0 only when they make a threefold (a single earlier
+  occurrence in the game history is not a draw). Fifty-move rule, insufficient material.
+* Quiescence: captures, e.p. and queen promotions (quiet queen promotions only onto cells
+  the opponent cannot take); all evasions when in check within the first 6 quiescence
+  plies (deeper: stand pat and noisy evasions only); a side with only king and pawns is
+  tested for stalemate at the horizon (also before reverse futility pruning).
 * Terminal scores: mate = ±(30000 − ply). Stalemate for the side to move:
   draw rule → 0; ¾-rule (Gliński) → −STALEMATE_VALUE for the stalemated side with
   STALEMATE_VALUE = 500 (≈ "clearly winning but not as good as mate").
 * Time: check `now_ms()` every 1024 nodes; abort and return the best move of the last
   completed iteration (or the best so far in the current iteration if it searched the
-  previous best first). Depth 1 always completes.
+  previous best first). Timed searches may also stop during depth 1 (some loaded positions
+  with many queens need millions of quiescence nodes at depth 1); they then play the best
+  root move searched so far, or the first ordered move if none finished, and report
+  depth 1. Depth-bounded searches (time_ms 0) always complete and are deterministic.
 * Evaluation (centipawns, tapered middlegame/endgame by non-pawn material):
   material P=100 N=300 B=300 R=500 Q=900 (adjust only with justification); centralisation
   (hex distance to f6) for N/B/Q and for K in the endgame; pawn advancement toward the

@@ -10,8 +10,8 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import {
-  ABI_VERSION, STATUS, PIECE, PIECE_LETTERS, MOVE_FLAGS, NUM_CELLS,
-  loadEngine, decodeMove, encodeMove,
+  ABI_VERSION, STATUS, PIECE, PIECE_LETTERS, MOVE_FLAGS, NUM_CELLS, MAX_PERFT_DEPTH,
+  loadEngine, decodeMove, encodeMove, Engine,
 } from '../web/js/engine.js';
 import {
   CELLS, FILES, FILE_OFFSET, DIRS_ORTHO, DIRS_DIAG, KNIGHT_JUMPS,
@@ -23,7 +23,14 @@ import { LEVELS, AiClient } from '../web/js/ai-client.js';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WASM_PATH = path.join(ROOT, 'web', 'hexchess.wasm');
 const argv = process.argv.slice(2);
-const FILTER = argv.includes('--filter') ? argv[argv.indexOf('--filter') + 1] || '' : '';
+let FILTER = '';
+if (argv.includes('--filter')) {
+  FILTER = argv[argv.indexOf('--filter') + 1] || '';
+  if (!FILTER || FILTER.startsWith('--')) {
+    console.error('usage: node tools/wasm-tests.mjs [--filter <text>] [--verbose]  (--filter needs a value)');
+    process.exit(2);
+  }
+}
 const VERBOSE = argv.includes('--verbose');
 
 // ---------------------------------------------------------------------------------------
@@ -52,7 +59,7 @@ const SPEC = {
     [[[-1, -1], [1, -2]], [[-1, 2], [1, 1]]],
   ],
   // §9.3 strength table: [maxDepth, timeMs, noise].
-  levels: [null, [1, 0, 250], [2, 0, 120], [3, 400, 40], [4, 700, 0], [6, 1200, 0], [9, 2500, 0], [0, 5000, 0], [0, 9000, 0]],
+  levels: [null, [1, 1000, 250], [2, 1000, 120], [3, 400, 40], [4, 700, 0], [6, 1200, 0], [9, 2500, 0], [0, 5000, 0], [0, 9000, 0]],
   // §7 exports and their parameter counts.
   exports: {
     hc_abi_version: 0, hc_alloc: 1, hc_free: 2, hc_str_ptr: 0,
@@ -249,6 +256,43 @@ test('ABI: imports, exports + arities, version, variants, BigInt perft, null han
   }
   c.eq(x.hc_king_cell(0, 0), -1, 'hc_king_cell(null) = -1');
   c.eq(x.hc_ep_cell(0), -1, 'hc_ep_cell(null) = -1');
+});
+
+test('engine.js: invalid variants and perft depths are rejected before they reach wasm', (c) => {
+  // wasm coerces its u32 arguments (ToInt32), so without a check 'McCooey', NaN, null or 0.5
+  // became variant 0 (Gliński), 2 ** 32 + 1 became variant 1, and perft(-1) became a depth
+  // of 2 ** 32 - 1, which overflows the wasm stack and leaves the instance trapped.
+  const badVariants = ['McCooey', '1', NaN, null, -0.5, 0.5, 1.9, true, [], {}, 2 ** 32, 2 ** 32 + 1, -1, 2, Infinity];
+  for (const v of badVariants) {
+    let threw = false;
+    try { engine.newGame(v).destroy(); } catch (e) { threw = true; }
+    c.ok(threw, `newGame(${fmt(v)}) throws`);
+  }
+  const g = engine.newGame(1);
+  g.makeMove('e3e5');
+  const before = snapshot(g);
+  for (const v of badVariants) {
+    c.eq(g.reset(v), false, `reset(${fmt(v)}) fails`);
+    c.eq(g.replay(v, '', []), false, `replay(${fmt(v)}, ...) fails`);
+  }
+  c.eq(snapshot(g), before, 'rejected variants leave the McCooey game untouched');
+  c.eq(g.reset(), true, 'reset() keeps the current variant');
+  c.eq(g.variant, 1, 'still McCooey');
+  for (const d of [-1, 1.5, MAX_PERFT_DEPTH + 1, 550, 2 ** 32 - 1, NaN, '2', null]) {
+    let err = null;
+    try { g.perft(d); } catch (e) { err = e; }
+    c.ok(err instanceof RangeError, `perft(${fmt(d)}) throws a RangeError`);
+  }
+  c.eq(MAX_PERFT_DEPTH, 32, 'MAX_PERFT_DEPTH');
+  // The raw export refuses depths above the cap instead of overflowing the stack.
+  for (const d of [MAX_PERFT_DEPTH + 1, 550, 100000, -1]) {
+    let r;
+    try { r = engine.x.hc_perft(g.ptr, d); } catch (e) { r = e.message; }
+    c.eq(r, 0n, `raw hc_perft(depth ${d}) = 0 (no trap)`);
+  }
+  c.eq(g.perft(2), 947n, 'the instance still works');
+  c.eq(g.fen(), SPEC.startFen[1], 'and the game is unchanged');
+  g.destroy();
 });
 
 // =======================================================================================
@@ -599,6 +643,55 @@ test('rules: SPEC §2.4 pawn examples (e4xf5 then f5-f7, b5xc6 e.p., McCooey d5x
   const capPromo = g.parseMove('exf11=N');
   c.ok(capPromo && capPromo.isCapture && capPromo.isPromotion && capPromo.captured === PIECE.ROOK, 'exf11=N flags');
   c.ok(g.makeMove(capPromo) && g.board()[cellIndex('f11')] === 2, 'exf11=N played');
+  g.destroy();
+});
+
+test('rules: positions with more than 512 legal moves (impossible material) list every move', (c) => {
+  // Counts from tools/reference/hexref.mjs. The engine's move list once held only 512 moves,
+  // so the last queens' moves were missing (no hints, not playable) and SAN was ambiguous.
+  const g = engine.newGame(0);
+  const cases = [
+    ['Q/Q1Q/Q3Q/Q2Q2Q/Q7Q/Q2Q1Q1Q2K/Q9Q/Q2Q6Q/QR8Q/BpR7Q/kBQQQQQQQQQ w - 0 1', 565],
+    ['1/Q1Q/Q3Q/Q2Q2Q/Q6rr/Q4Q2Qrk/Q8rr/Q9Q/1Q8Q/1Q8Q/KQQQQQQQQQQ w - 0 1', 526],
+    ['Q/Q1Q/Q3Q/3Q2Q/BNR5Q/Nk1N1Q1Q2Q/BNR7Q/3Q1Q4Q/Q9Q/Q9Q/QQKQQQQQQQQ w - 0 1', 528],
+  ];
+  for (const [fen, n] of cases) {
+    if (!c.ok(g.loadFen(fen), `load ${fen}`)) continue;
+    const codes = g.legalMoveCodes();
+    c.eq(codes.length, n, `${fen}: legal moves`);
+    c.eq(new Set(codes.map((m) => m & 0xfffff)).size, n, `${fen}: distinct moves`);
+    c.eq(g.perft(1), BigInt(n), `${fen}: perft(1)`);
+    c.ok(g.eval() <= 20000, `${fen}: eval clamped (${g.eval()})`);
+    const r = g.search({ maxDepth: 3 });
+    c.eq(r.info.score, MATE - 1, `${fen}: the search finds the mate in one`);
+    const t = engine.newGame(0);
+    t.loadFen(fen);
+    c.ok(t.makeMove(r.code) && t.status === STATUS.CHECKMATE, `${fen}: ${g.san(r.code)} mates`);
+    t.destroy();
+  }
+  g.loadFen(cases[0][0]);
+  const from = (name) => g.legalMoves().filter((m) => m.fromName === name).length;
+  c.same(['l3', 'l4', 'l5'].map(from), [15, 20, 19], 'moves of the queens generated last');
+  c.eq(g.san('a3e5'), 'Qa3e5', 'SAN disambiguates against l3e5');
+  c.eq(g.san('l3e5'), 'Qle5', 'SAN of l3e5');
+  c.ok(g.makeMove('l3k4'), 'l3k4 is playable');
+  g.destroy();
+});
+
+test('FEN: the engine reads back every FEN it writes (move counters at the 9-digit limit)', (c) => {
+  const g = engine.newGame(0);
+  const board = SPEC.startFen[0].split(' ')[0];
+  for (const [side, plies] of [['b', 1], ['w', 2]]) {
+    c.ok(g.loadFen(`${board} ${side} - 0 999999999`), `load fullmove 999999999 (${side} to move)`);
+    for (let k = 0; k < plies; k++) g.makeMove(g.legalMoveCodes()[0]);
+    c.eq(g.fullmoveNumber, 1000000000, 'the counter itself keeps counting');
+    const fen = g.fen();
+    c.ok(fen.endsWith(' 999999999'), `written capped at the parser limit: ${fen}`);
+    const t = engine.newGame(0);
+    c.ok(t.loadFen(fen), `the written FEN loads: ${fen}`);
+    t.destroy();
+  }
+  c.eq(g.loadFen(`${board} w - 0 1000000000`), false, 'a 10-digit fullmove number is rejected');
   g.destroy();
 });
 
@@ -1001,7 +1094,51 @@ test('search: §9.3 level table; levels 1–4 return a legal move in time and le
   const a = g.search({ maxDepth: 2, noise: 120, seed: 5 });
   const b = g.search({ maxDepth: 2, noise: 120, seed: 5 });
   c.eq(a.code, b.code, 'same seed → same move');
+  // Noise never makes levels 1-3 skip a mate in one for a slower mate (here many moves mate
+  // in two or three; noise on mate scores used to pick among them almost at random).
+  c.ok(g.loadFen('1/3/3R1/5Q1/4p4/3p1P3pk/4p6/4P6/3P2P1P2/7P3/2P4K3 w - 1 39'), 'load McCooey mate-in-1 position');
+  for (let level = 1; level <= 3; level++) {
+    const { maxDepth, timeMs, noise } = LEVELS[level];
+    for (let seed = 0; seed < 16; seed++) {
+      const r = g.search({ maxDepth, timeMs, noise, seed });
+      if (!c.eq(g.san(r.code), 'Qxk6#', `level ${level} seed ${seed}: plays the mate in one`)) break;
+      c.eq(r.info.score, MATE - 1, `level ${level} seed ${seed}: mate score`);
+    }
+  }
   g.destroy();
+});
+
+test('search: timed-out searches report a valid score and PV (deterministic fake clock)', async (c) => {
+  // A separate instance whose env.now_ms advances 1 ms per call, so where the time limit
+  // strikes is reproducible. A time-out between an aspiration fail-high and the fail-low of
+  // the same move's re-search used to report -32000 (shown as a mate) with a 1-move PV.
+  let clock = 0;
+  const inst = await WebAssembly.instantiate(engine.module, { env: { now_ms: () => (clock += 1) } });
+  const e = new Engine(engine.module, inst);
+  const cases = [
+    [0, '1/2k/5/7/6r2/3p2p4/4p6/2p8/11/1n9/9K1 w - 6 67'],
+    [1, '1/2k/5/4P2/9/11/6KP3/8N2/11/11/11 b - 2 68'],
+    [0, '1/2k/5/4P2/9/11/6KP3/8N2/11/11/11 b - 2 68'],
+    [1, 'b/1b1/4r/p1pp1pk/Q1p2p1p1/11/1B4P4/3PnP2Nr1/n1PKP6/3R1B1P3/7RPq1 b - 15 28'],
+  ];
+  let searches = 0;
+  for (const [v, fen] of cases) {
+    const g = e.newGame(v);
+    if (!c.ok(g.loadFen(fen), `load ${fen}`)) continue;
+    const legal = g.legalMoveCodes();
+    for (let i = 0; i < 120; i++) {
+      const timeMs = 2 + ((i * 7) % 40);
+      const r = g.search({ maxDepth: 0, timeMs });
+      searches++;
+      const where = `${SPEC.names[v]} ${fen} search #${i} (${timeMs} ms)`;
+      c.ok(legal.includes(r.code), () => `${where}: legal move`);
+      c.ok(Math.abs(r.info.score) < MATE, () => `${where}: score ${r.info.score} in range`);
+      c.ok(r.info.pv[0] === r.code, () => `${where}: PV starts with the move`);
+      c.ok(r.info.depth >= 1, () => `${where}: depth ${r.info.depth}`);
+    }
+    g.destroy();
+  }
+  c.eq(searches, 480, 'timed searches');
 });
 
 // =======================================================================================
@@ -1073,6 +1210,12 @@ test('AI worker protocol (§8.2): init → ready, search → result rebuilt from
   w.postMessage({ type: 'search', id: 31, variant: 5, startFen: '', moves: [], maxDepth: 1, timeMs: 0, noise: 0, seed: 0 });
   const e2 = await next();
   c.ok(e2?.type === 'error' && e2.id === 31, 'bad variant → error with id');
+  // Values wasm would coerce to a real variant are rejected too (not searched as Gliński).
+  for (const [k, variant] of [undefined, 'McCooey', '1', 1.5, null, 2 ** 32 + 1, -1].entries()) {
+    w.postMessage({ type: 'search', id: 40 + k, variant, startFen: '', moves: [], maxDepth: 1, timeMs: 0, noise: 0, seed: 0 });
+    const r = await next();
+    c.ok(r?.type === 'error' && r.id === 40 + k, `variant ${fmt(variant)} → error with id`);
+  }
   w.postMessage({ type: 'search', id: 32, variant: 0, startFen: 'nonsense', moves: [], maxDepth: 1, timeMs: 0, noise: 0, seed: 0 });
   const e3 = await next();
   c.ok(e3?.type === 'error' && e3.id === 32, 'bad start FEN → error with id');
@@ -1124,7 +1267,23 @@ test('AiClient: worker mode (simulated Worker) and main-thread fallback in Node;
   const g = engine.newGame(0);
   c.ok(g.legalMoveCodes().includes(r.move), 'main-thread move is legal');
   g.destroy();
+  // A bad variant is refused, never coerced to Gliński (0) or McCooey (1).
+  for (const variant of [undefined, null, 'McCooey', '1', 1.5, NaN, -1, 2, 2 ** 32, 2 ** 32 + 1, {}]) {
+    const bad = await ai.search({ variant, startFen: '', moves: [], level: 1 });
+    c.ok(bad && bad.move === 0 && /invalid variant/.test(bad.error || ''), `AiClient refuses variant ${String(variant)}`);
+  }
+  const ok1 = await ai.search({ variant: 1, startFen: '', moves: [], level: 1 });
+  c.ok(ok1 && ok1.move !== 0, 'AiClient still answers after refusing bad variants');
   ai.dispose();
+});
+
+test('engine.js: lastError() explains a rejected FEN and is empty after a success', (c) => {
+  const g = engine.newGame(0);
+  c.eq(g.loadFen('this is not a FEN'), false, 'garbage FEN rejected');
+  c.ok(engine.lastError().length > 0, 'lastError() has a reason');
+  c.ok(g.loadFen(g.startFen()), 'start FEN accepted');
+  c.eq(engine.lastError(), '', 'lastError() empty after a success');
+  g.destroy();
 });
 
 // =======================================================================================
@@ -1255,4 +1414,8 @@ for (const t of tests) {
   if (c.suppressed) console.log(`       … ${c.suppressed} more failures`);
 }
 console.log(`\n${ran - failed}/${ran} tests passed, ${checks} checks, ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+if (ran === 0) {
+  console.error(`no test name contains "${FILTER}"`);
+  process.exit(1);
+}
 process.exit(failed ? 1 : 0);

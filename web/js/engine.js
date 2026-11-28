@@ -16,6 +16,8 @@ export const ABI_VERSION = 1;
 export const WHITE = 0;
 export const BLACK = 1;
 export const NUM_CELLS = 91;
+/** Deepest perft the engine accepts (hc_perft returns 0 above it; each level uses stack). */
+export const MAX_PERFT_DEPTH = 32;
 
 export const STATUS = Object.freeze({
   ONGOING: 0,
@@ -187,6 +189,14 @@ export class Engine {
     return new HexGame(this, variant);
   }
 
+  /**
+   * Why the last hc_load_fen on this instance failed ('' after a success, or when this build
+   * lacks the extra export hc_last_error). Read it right after the failed load.
+   */
+  lastError() {
+    return typeof this.x.hc_last_error === 'function' ? this.readString(this.x.hc_last_error()) : '';
+  }
+
   /** Last search's info block (§7 hc_search_info_ptr). */
   searchInfo() {
     const ptr = this.x.hc_search_info_ptr() >>> 0;
@@ -204,13 +214,24 @@ export class Engine {
   }
 }
 
+/**
+ * True if `v` is the index of a variant the engine knows. Checked before any call into wasm,
+ * which would coerce it (ToInt32): 'McCooey', NaN, null or 0.5 would silently become
+ * Gliński (0) and 2 ** 32 + 1 McCooey (1).
+ */
+function isVariantIndex(engine, v) {
+  return Number.isInteger(v) && v >= 0 && v < engine.variantCount();
+}
+
 /** A game handle (§7 `G`): position + history inside the engine. */
 export class HexGame {
   constructor(engine, variant = 0) {
     this.engine = engine;
     this.x = engine.x;
+    this.ptr = 0;
+    if (!isVariantIndex(engine, variant)) throw new Error(`invalid variant ${String(variant)}`);
     this.ptr = this.x.hc_new(variant) >>> 0;
-    if (!this.ptr) throw new Error(`invalid variant ${variant}`);
+    if (!this.ptr) throw new Error(`invalid variant ${String(variant)}`);
   }
 
   _live() {
@@ -235,9 +256,12 @@ export class HexGame {
     return this.engine.stalemateRule(this.variant);
   }
 
-  /** New game at a variant's start position (default: the current variant). */
+  /** New game at a variant's start position (default: the current variant); false (game
+   *  unchanged) for anything but a known variant index. */
   reset(variant = this.variant) {
-    return this.x.hc_reset(this._live(), variant) === 1;
+    const g = this._live();
+    if (!isVariantIndex(this.engine, variant)) return false;
+    return this.x.hc_reset(g, variant) === 1;
   }
 
   /** Load a FEN; on success history is cleared and it becomes the start position. */
@@ -381,9 +405,14 @@ export class HexGame {
     return this.historyCodes().map((code, i) => ({ code, san: sans[i], move: decodeMove(code) }));
   }
 
-  /** Leaf count of the legal move tree (BigInt). */
+  /** Leaf count of the legal move tree (BigInt). Throws a RangeError unless depth is an
+   *  integer from 0 to MAX_PERFT_DEPTH (a negative depth would reach wasm as 2 ** 32 - 1). */
   perft(depth) {
-    return BigInt.asUintN(64, BigInt(this.x.hc_perft(this._live(), depth)));
+    const g = this._live();
+    if (!Number.isInteger(depth) || depth < 0 || depth > MAX_PERFT_DEPTH) {
+      throw new RangeError(`perft depth must be an integer from 0 to ${MAX_PERFT_DEPTH} (got ${String(depth)})`);
+    }
+    return BigInt.asUintN(64, BigInt(this.x.hc_perft(g, depth)));
   }
 
   /** Static evaluation in centipawns from White's point of view. */

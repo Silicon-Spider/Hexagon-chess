@@ -371,6 +371,16 @@ export class BoardView {
     this._renderMarks();
   }
 
+  /**
+   * Drop whatever the user is doing on the board: a drag in progress (the piece goes back),
+   * an open promotion picker and the selection. Used by Escape and before a dialog opens.
+   */
+  cancelInteraction() {
+    this._cancelDrag(true);
+    this.cancelPromotion();
+    this.clearSelection();
+  }
+
   get promotionOpen() {
     return !!this.promo;
   }
@@ -641,6 +651,14 @@ export class BoardView {
   _onDown(e) {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     if (this.h.onGesture) this.h.onGesture();
+    // A second finger while one is already down is a pinch, never a move: drop the drag (the
+    // piece goes back) and ignore this press. A mouse is always primary; a palm touch during
+    // a pen drag is a primary touch and is ignored by the drag check below.
+    if (!e.isPrimary) {
+      this._cancelDrag(true);
+      this.clearSelection();
+      return;
+    }
     if (this.drag) return;
     if (this.promo) {
       e.preventDefault();
@@ -700,7 +718,15 @@ export class BoardView {
     const p = this._userPoint(e);
     d.el.setAttribute('transform', `translate(${fmt(p.x)} ${fmt(p.y)}) scale(1.12)`);
     const cell = this._cellAtEvent(e);
-    this._setHover(cell !== d.cell && this._targetsOf(d.cell).has(cell) ? cell : -1);
+    this._setHover(cell >= 0 && cell !== d.cell && this._showsAsTarget(d.cell, cell) ? cell : -1);
+  }
+
+  /**
+   * Whether hovering `cell` with the piece on `from` gets target feedback. With "Show legal
+   * moves" off every cell does, so the hover does not give away which moves are legal.
+   */
+  _showsAsTarget(from, cell) {
+    return !this.opts.legal || this._targetsOf(from).has(cell);
   }
 
   _mouseHover(cell) {
@@ -708,7 +734,7 @@ export class BoardView {
     let hover = -1;
     if (this.interactive && cell >= 0) {
       if (this._isOwn(cell)) cursor = 'grab';
-      else if (this.selected >= 0 && this._targetsOf(this.selected).has(cell)) {
+      else if (this.selected >= 0 && this._showsAsTarget(this.selected, cell)) {
         cursor = 'pointer';
         hover = cell;
       }
@@ -791,6 +817,11 @@ export class BoardView {
     const d = this.drag;
     if (!d) return;
     this.drag = null;
+    try {
+      if (this.svg.hasPointerCapture(d.pointerId)) this.svg.releasePointerCapture(d.pointerId);
+    } catch (err) {
+      /* synthetic events */
+    }
     this.svg.classList.remove('is-dragging');
     this._setHover(-1);
     if (d.moved) this._returnDragged(d, !!animate);

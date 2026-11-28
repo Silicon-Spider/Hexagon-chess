@@ -115,14 +115,13 @@ function canHumanInput() {
   return S.ready && !S.thinking && humanToMove();
 }
 
-function startInfo() {
-  const parts = S.game.startFen().split(/\s+/);
+function startInfo(g = S.game) {
+  const parts = g.startFen().split(/\s+/);
   return { color: parts[1] === 'b' ? BLACK : WHITE, number: Math.max(1, parseInt(parts[4], 10) || 1) };
 }
 
-/** Final result of the current position, or null while the game is on. */
-function resultInfo() {
-  const g = S.game;
+/** Final result of a game's current position (default: the displayed one), or null while it is on. */
+function resultInfo(g = S.game) {
   const st = g.status;
   if (st === STATUS.ONGOING) return null;
   const turn = g.turn;
@@ -159,13 +158,23 @@ function resultInfo() {
   }
 }
 
-function formatScore(info) {
+/**
+ * The evaluation readout for the last search, shown at ply `ply` (one or two plies after the
+ * searched position). Mate scores count plies from the searched position (SPEC §7), so the
+ * plies played since then are subtracted; once the game is over its result is shown instead.
+ */
+function formatScore(info, ply, result) {
+  if (result) {
+    const share = result.winner === WHITE ? 1 : result.winner === BLACK ? 0 : 0.5;
+    return { text: result.score, whiteShare: Math.min(0.97, Math.max(0.03, share)), lead: result.winner === WHITE ? 'w' : result.winner === BLACK ? 'b' : '' };
+  }
   const whiteCp = info.color === WHITE ? info.score : -info.score;
   const mate = Math.abs(whiteCp) >= 29000;
   let text;
   let share;
   if (mate) {
-    const moves = Math.max(1, Math.ceil((30000 - Math.abs(whiteCp)) / 2));
+    const elapsed = Math.max(0, ply - (info.plyAfter - 1));
+    const moves = Math.max(1, Math.ceil((30000 - Math.abs(whiteCp) - elapsed) / 2));
     text = whiteCp > 0 ? `#${moves}` : `#-${moves}`;
     share = whiteCp > 0 ? 1 : 0;
   } else {
@@ -222,7 +231,7 @@ function buildView() {
   // (or one reply after) the position the computer produced.
   const fresh = S.lastInfo && (ply === S.lastInfo.plyAfter || ply === S.lastInfo.plyAfter + 1);
   if (S.settings.evalBar && fresh && S.config.mode !== 'hvh') {
-    view.eval = formatScore(S.lastInfo);
+    view.eval = formatScore(S.lastInfo, ply, result);
     const i = S.lastInfo;
     const kn = i.ms > 0 ? `${formatCount(Math.round((i.nodes / i.ms) * 1000))} n/s` : '';
     const pv = i.pvSan && i.pvSan.length ? ` · ${i.pvSan.slice(0, 5).join(' ')}` : '';
@@ -274,14 +283,17 @@ function buildView() {
   view.players = [playerView(1 - bottom), playerView(bottom)];
 
   const si = startInfo();
+  // Shown only while the list is empty (start position, nothing to redo).
+  let emptyText = `No moves yet — ${si.color === BLACK ? 'Black to play' : 'White begins'}.`;
+  if (result) emptyText = 'No moves — the game is already over.';
+  else if (S.config.mode === 'hvc' && S.config.humanColor !== si.color) emptyText = 'The computer moves first.';
   view.moves = {
     firstColor: si.color,
     firstNumber: si.number,
     ply,
     sans: g.historySan().concat(S.redo.slice().reverse().map((e) => e.san)),
-    emptyText: S.config.mode === 'hvc' && S.config.humanColor !== si.color ? 'The computer moves first.' : 'No moves yet — White begins.',
+    emptyText,
   };
-  if (si.color === BLACK && !ply && !S.redo.length) view.moves.emptyText = 'No moves yet — Black to play.';
   view.canBack = ply > 0;
   view.canForward = S.redo.length > 0;
   view.canUndo = undoCount() > 0;
@@ -319,6 +331,8 @@ function render(opts = {}) {
   const brandShort = $('#brand-variant-short');
   if (brandShort) brandShort.textContent = variantName(g.variant);
   document.documentElement.dataset.variant = String(g.variant);
+  // The FEN & export dialog may be open while the computer moves.
+  if (S.dlg.position && S.dlg.position.isOpen) S.dlg.position.refresh({ fen: g.fen(), exportText: exportText() });
 }
 
 /** Update what the user may do and the panel, without touching the pieces. */
@@ -372,12 +386,29 @@ function restoreGame() {
       g.reset(cfg.variant);
       return false;
     }
+    let complete = true;
     for (const code of Array.isArray(saved.moves) ? saved.moves : []) {
-      if (!g.makeMove(Number(code) >>> 0)) break;
+      if (!g.makeMove(Number(code) >>> 0)) {
+        complete = false;
+        break;
+      }
     }
-    const redo = Array.isArray(saved.redo) ? saved.redo : [];
-    const sans = Array.isArray(saved.redoSan) ? saved.redoSan : [];
-    S.redo = redo.map((code, i) => ({ code: Number(code) >>> 0, san: String(sans[i] || '?') }));
+    // The redo list is rebuilt through the engine (legality and SAN), never trusted from
+    // storage; it only belongs to the position when every saved move replayed.
+    const redo = [];
+    const saveRedo = complete && Array.isArray(saved.redo) ? saved.redo : [];
+    for (let i = saveRedo.length - 1; i >= 0; i--) {
+      const code = Number(saveRedo[i]) >>> 0;
+      const san = g.san(code);
+      if (!san || !g.makeMove(code)) {
+        complete = false;
+        break;
+      }
+      redo.unshift({ code: g.historyMove(g.ply - 1), san });
+    }
+    for (let i = 0; i < redo.length; i++) g.undo();
+    if (!complete) toast('The saved game could not be restored completely.', 'warn');
+    S.redo = redo;
     S.config = cfg;
     S.flipped = !!saved.flipped;
     S.paused = !!saved.paused;
@@ -466,15 +497,27 @@ function syncAutoFlip() {
   if (S.config.mode === 'hvh' && S.config.autoFlip) S.flipped = S.game.turn === BLACK;
 }
 
+/** Tell screen readers which move was just played (the status line only says whose turn it is). */
+function announceMove(color) {
+  const node = $('#move-announce');
+  if (!node) return;
+  const g = S.game;
+  let who = color === WHITE ? 'White' : 'Black';
+  if (S.config.mode === 'hvc') who = color === S.config.humanColor ? 'You' : 'The computer';
+  node.textContent = `${who} played ${g.historySanAt(g.ply - 1)}.`;
+}
+
 /** Apply a legal move (from the user or the computer). */
 function applyMove(move, { dropped = false } = {}) {
   const g = S.game;
+  const color = g.turn;
   if (!g.makeMove(move.code)) return false;
   S.redo = [];
   const made = decodeMove(g.historyMove(g.ply - 1));
   syncAutoFlip();
   render({ move: made, dropped });
   playSoundFor(made);
+  announceMove(color);
   persist();
   if (g.isGameOver) announceGameOver();
   else maybeStartAI();
@@ -482,8 +525,27 @@ function applyMove(move, { dropped = false } = {}) {
 }
 
 function onBoardMove(move, meta) {
-  if (!canHumanInput()) return false;
+  // A drop that ends while a dialog is open (one opened by a key mid-drag) is not a move.
+  if (!canHumanInput() || anyDialogOpen()) return false;
   return applyMove(move, { dropped: !!(meta && meta.dropped) });
+}
+
+/** The move-entry field (SAN or coordinates). Returns '' once the move is played, else why not. */
+function playTypedMove(text) {
+  const t = String(text || '').trim();
+  if (!t) return 'Type a move first, for example f6 or Nf3.';
+  if (!S.ready) return 'The engine is still loading.';
+  const g = S.game;
+  if (g.isGameOver) return 'The game is over.';
+  if (S.config.mode === 'cvc') return 'The computer plays both sides in the demo.';
+  if (!canHumanInput()) return S.thinking ? 'The computer is thinking — wait for its move.' : 'It is the computer’s turn.';
+  const m = g.parseMove(t);
+  if (!m) {
+    const promo = g.parseMove(`${t}q`);
+    if (promo && promo.isPromotion) return `Say what the pawn becomes: ${t}=Q, =R, =B or =N.`;
+    return `${t} is not a legal move here.`;
+  }
+  return onBoardMove(m, { dropped: false }) ? '' : `${t} is not a legal move here.`;
 }
 
 function announceGameOver() {
@@ -528,6 +590,8 @@ function undoSteps(count) {
 }
 
 function stepBack() {
+  // Nothing to step back to (the ◀ button is disabled then): leave a running search alone.
+  if (!S.game.ply) return;
   cancelAI();
   if (S.config.mode === 'cvc') S.paused = true;
   const m = undoPly();
@@ -537,6 +601,12 @@ function stepBack() {
 }
 
 function stepForward() {
+  // Nothing to redo (the ▶ button is disabled then): do not restart a running search.
+  // maybeStartAI() does nothing while the computer thinks, but restarts it if it stopped.
+  if (!S.redo.length) {
+    maybeStartAI();
+    return;
+  }
   cancelAI();
   const m = redoPly();
   syncAutoFlip();
@@ -671,6 +741,7 @@ function newGame(cfg, fen) {
   S.redo = [];
   S.lastInfo = null;
   S.paused = false;
+  S.panel.clearMoveMessage();
   if (cfg.mode === 'hvc') S.flipped = cfg.humanColor === BLACK;
   else if (cfg.mode === 'hvh') S.flipped = cfg.autoFlip ? g.turn === BLACK : false;
   else S.flipped = false;
@@ -680,12 +751,30 @@ function newGame(cfg, fen) {
   return null;
 }
 
+/**
+ * Why the engine rejected the last FEN (the extra export hc_last_error, not in SPEC §7), or ''
+ * when this build cannot say. The reason is global to the wasm instance: read it right after
+ * the failed load, before anything else loads a FEN.
+ */
+function fenErrorReason() {
+  const e = S.engine;
+  try {
+    if (typeof e.lastError === 'function') return String(e.lastError() || '');
+    if (e.x && typeof e.x.hc_last_error === 'function') return e.readString(e.x.hc_last_error());
+  } catch (err) {
+    /* informational only */
+  }
+  return '';
+}
+
 function loadFenFromDialog(fen, variant) {
   const v = normalizeVariant(variant);
   const probe = S.engine.newGame(v);
   const ok = probe.loadFen(fen);
+  const reason = ok ? '' : fenErrorReason();
   probe.destroy();
   if (!ok) {
+    if (reason) return `Not a valid ${variantName(v)} position: ${reason}.`;
     return `Not a valid ${variantName(v)} position. A FEN needs 11 ranks (from rank 11 down to 1) with the right number of cells, one king per side, no pawns on their promotion cells, and the side that is not to move must not be in check.`;
   }
   const err = newGame(makeConfig({ variant: v }), fen);
@@ -697,10 +786,28 @@ function asciiScore(score) {
   return score.replace(/½/g, '1/2').replace(/¾/g, '3/4').replace(/¼/g, '1/4').replace(/–/g, '-');
 }
 
+/**
+ * The game record of the whole line: the moves played plus any moves ahead of the displayed
+ * position (while reviewing or after Undo), with the result of its final position. It is
+ * replayed on a scratch game, which also checks every move and leaves the live game alone.
+ */
 function exportText() {
   const g = S.game;
-  const r = resultInfo();
-  const si = startInfo();
+  let t = null;
+  try {
+    t = S.engine.newGame(g.variant);
+    t.replay(g.variant, g.startFen(), g.historyCodes().concat(S.redo.slice().reverse().map((e) => e.code)));
+    return gameRecord(t);
+  } catch (e) {
+    return gameRecord(g);
+  } finally {
+    if (t) t.destroy();
+  }
+}
+
+function gameRecord(g) {
+  const r = resultInfo(g);
+  const si = startInfo(g);
   const sans = g.historySan();
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
@@ -739,10 +846,22 @@ function exportText() {
 
 // --------------------------------------------------------------------------- settings
 
-function applySettings() {
-  const s = S.settings;
-  const root = document.documentElement;
+/** Settings as stored may come from another version or be tampered with: keep known values only. */
+function normalizeSettings(stored) {
+  const s = { ...DEFAULT_SETTINGS };
+  if (stored && typeof stored === 'object' && !Array.isArray(stored)) {
+    for (const k of Object.keys(DEFAULT_SETTINGS)) {
+      if (typeof stored[k] === typeof DEFAULT_SETTINGS[k]) s[k] = stored[k];
+    }
+  }
   if (!BOARD_THEMES.some((t) => t.id === s.theme)) s.theme = DEFAULT_SETTINGS.theme;
+  if (!['auto', 'light', 'dark'].includes(s.ui)) s.ui = DEFAULT_SETTINGS.ui;
+  return s;
+}
+
+function applySettings() {
+  const s = (S.settings = normalizeSettings(S.settings));
+  const root = document.documentElement;
   root.dataset.board = s.theme;
   if (s.ui === 'light' || s.ui === 'dark') root.dataset.ui = s.ui;
   else delete root.dataset.ui;
@@ -753,22 +872,28 @@ function applySettings() {
 
 // --------------------------------------------------------------------------- dialogs
 
+// A dialog opened with a key mid-drag must not leave the piece following the pointer behind it.
+
 function openNewGame() {
   if (!S.ready) return;
+  S.board.cancelInteraction();
   S.dlg.newGame.open(S.config, S.variants);
 }
 
 function openHelp() {
   if (!S.variants.length) return;
+  S.board.cancelInteraction();
   S.dlg.help.open(S.game ? S.game.variant : 0);
 }
 
 function openSettings() {
+  S.board.cancelInteraction();
   S.dlg.settings.open(S.settings);
 }
 
 function openPosition() {
   if (!S.ready) return;
+  S.board.cancelInteraction();
   S.dlg.position.open({ fen: S.game.fen(), exportText: exportText(), variants: S.variants, variant: S.game.variant });
 }
 
@@ -795,7 +920,7 @@ function onKey(e) {
     case 'u': case 'U': undoMove(); break;
     case 'h': case 'H': case '?': openHelp(); break;
     case 's': case 'S': openSettings(); break;
-    case 'Escape': S.board.clearSelection(); break;
+    case 'Escape': S.board.cancelInteraction(); break;
     default: return;
   }
   e.preventDefault();
@@ -904,7 +1029,7 @@ function installTestHook(ready) {
 
 async function boot() {
   injectPieceSymbols(document);
-  S.settings = { ...DEFAULT_SETTINGS, ...loadJSON('settings.v1', {}) };
+  S.settings = normalizeSettings(loadJSON('settings.v1', {}));
   S.board = new BoardView($('#board'), {
     onMove: onBoardMove,
     onGesture: () => {
@@ -920,6 +1045,7 @@ async function boot() {
     onPause: togglePause,
     onPosition: openPosition,
     onResume: playFromHere,
+    onTypedMove: playTypedMove,
   });
   applySettings();
 

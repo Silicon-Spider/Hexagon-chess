@@ -46,6 +46,11 @@ pub const PIECE_VALUE: [i32; 7] = [0, 100, 300, 300, 500, 900, 0];
 
 /// Bonus for the side to move, added by [`evaluate_stm`] only (see the module docs).
 pub const TEMPO: i32 = 10;
+/// The static evaluation is clamped to `±EVAL_LIMIT`, far beyond any material a real game can
+/// reach (about ±13000) but well inside the search's mate range (±29872) and the i16 fields of
+/// the transposition table, so that positions loaded with dozens of queens are never scored
+/// (or displayed) as a forced mate.
+pub const EVAL_LIMIT: i32 = 20000;
 
 /// Phase weight of each piece kind (pawns and kings do not count).
 const PHASE_INC: [i32; 7] = [0, 0, 1, 1, 2, 4, 0];
@@ -201,7 +206,8 @@ pub fn phase(pos: &Position) -> i32 {
     p.min(PHASE_MAX)
 }
 
-/// Static evaluation in centipawns from WHITE's point of view (no tempo term).
+/// Static evaluation in centipawns from WHITE's point of view (no tempo term), clamped to
+/// `±EVAL_LIMIT`.
 pub fn evaluate(pos: &Position) -> i32 {
     let v = pos.variant() as usize;
     let occ = pos.occupied();
@@ -348,7 +354,7 @@ pub fn evaluate(pos: &Position) -> i32 {
             }
         }
     }
-    score
+    score.clamp(-EVAL_LIMIT, EVAL_LIMIT)
 }
 
 /// Evaluation from the side to move's point of view, including the tempo bonus (the search's

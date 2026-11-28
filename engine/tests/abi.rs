@@ -45,6 +45,16 @@ fn info() -> Vec<i32> {
     unsafe { std::slice::from_raw_parts(p, 38) }.to_vec()
 }
 
+/// Runs a real search on a separate game so that the info buffer holds a non-zero result
+/// (a check that a later call zeroes the buffer is otherwise vacuous).
+fn fill_info() {
+    let live = hc_new(0);
+    assert_ne!(hc_search(live, 2, 0, 0, 0), 0);
+    let inf = info();
+    assert!(inf[0] >= 1 && inf[5] >= 1, "{inf:?}");
+    hc_destroy(live);
+}
+
 #[test]
 fn variants_and_strings() {
     assert_eq!(hc_abi_version(), 1);
@@ -182,14 +192,17 @@ fn search_and_make_move_refuse_finished_games() {
     let mate = "b/1bk/n1Q1n/r5r/1pp1ppppp/1pq1p6/5P5/4P1P4/3P3P3/1PP2B2P2/1BRN1BKNRP1 b - 0 4";
     assert_eq!(with_input(mate.as_bytes(), |p, l| hc_load_fen(g, p, l)), 1);
     assert_eq!(hc_status(g), 1);
+    fill_info();
     assert_eq!(hc_search(g, 3, 0, 0, 0), 0);
-    assert_eq!(info()[0..6], [0, 0, 0, 0, 0, 0]);
+    assert_eq!(info(), [0; 38], "the previous search's info is cleared");
     assert_eq!(hc_gen_moves(g), 0);
     // Stalemate.
     let stalemate = "k/1P1/2K2/7/9/11/11/11/11/11/11 b - 1 1";
     assert_eq!(with_input(stalemate.as_bytes(), |p, l| hc_load_fen(g, p, l)), 1);
     assert_eq!(hc_status(g), 2);
+    fill_info();
     assert_eq!(hc_search(g, 3, 0, 0, 0), 0);
+    assert_eq!(info(), [0; 38]);
     // Insufficient material: legal moves exist, but the game is over.
     let kk = "k/3/5/7/9/11/11/11/11/11/K10 w - 0 1";
     assert_eq!(with_input(kk.as_bytes(), |p, l| hc_load_fen(g, p, l)), 1);
@@ -198,7 +211,9 @@ fn search_and_make_move_refuse_finished_games() {
     assert!(n > 0, "gen_moves ignores draw rules");
     let first = moves(g)[0];
     assert_eq!(hc_make_move(g, first), 0);
+    fill_info();
     assert_eq!(hc_search(g, 2, 0, 0, 0), 0);
+    assert_eq!(info(), [0; 38]);
     hc_destroy(g);
 }
 
@@ -231,7 +246,9 @@ fn null_handles_never_crash() {
     assert_eq!(hc_history_san(n, 0), 0);
     assert_eq!(hc_perft(n, 3), 0);
     assert_eq!(hc_eval(n), 0);
+    fill_info();
     assert_eq!(hc_search(n, 1, 0, 0, 0), 0);
+    assert_eq!(info(), [0; 38], "a null handle also clears the info");
     // Null input pointers with a non-zero length are rejected too.
     let g = hc_new(0);
     assert_eq!(hc_parse_move(g, std::ptr::null(), 4), 0);
@@ -240,5 +257,24 @@ fn null_handles_never_crash() {
     let p = hc_alloc(0);
     assert!(!p.is_null());
     hc_free(p, 0);
+    hc_destroy(g);
+}
+
+#[test]
+fn perft_depth_is_capped() {
+    // Each perft level keeps a move list on the (1 MiB, in wasm) stack; an absurd depth used
+    // to overflow it and leave the instance trapped. A depth above the cap now returns 0.
+    let g = hc_new(0);
+    assert_eq!(hc_perft(g, 2), 2_586);
+    for depth in [MAX_PERFT_DEPTH + 1, 550, 100_000, u32::MAX] {
+        assert_eq!(hc_perft(g, depth), 0, "depth {depth}");
+    }
+    // The maximum depth itself is accepted (instant here: the side to move is mated).
+    let mate = "b/1bk/n1Q1n/r5r/1pp1ppppp/1pq1p6/5P5/4P1P4/3P3P3/1PP2B2P2/1BRN1BKNRP1 b - 0 4";
+    assert_eq!(with_input(mate.as_bytes(), |p, l| hc_load_fen(g, p, l)), 1);
+    assert_eq!(hc_perft(g, MAX_PERFT_DEPTH), 0, "no legal moves");
+    assert_eq!(hc_perft(g, 0), 1);
+    assert_eq!(hc_reset(g, 0), 1);
+    assert_eq!(hc_perft(g, 1), 51, "still usable");
     hc_destroy(g);
 }
